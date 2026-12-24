@@ -1,0 +1,38 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build Debug",
+            "type": "shell",
+            "command": "PATH=/usr/bin:/bin cmake --preset Debug && PATH=/usr/bin:/bin cmake --build --preset Debug",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "build Release",
+            "type": "shell",
+            "command": "PATH=/usr/bin:/bin cmake --preset Release && PATH=/usr/bin:/bin cmake --build --preset Release",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "flash Debug (OpenOCD)",
+            "type": "shell",
+            "command": "openocd -f openocd.cfg -c \"program build/Debug/arm.elf verify reset exit\"",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": "build Debug",
+            "problemMatcher": []
+        }
+    ]
+}

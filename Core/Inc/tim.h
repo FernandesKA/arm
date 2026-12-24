@@ -1,0 +1,123 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file    tim.h
+  * @brief   This file contains all the function prototypes for
+  *          the tim.c file
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Define to prevent recursive inclusion -------------------------------------*/
+#ifndef __TIM_H__
+#define __TIM_H__
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* USER CODE BEGIN Includes */
+
+/* USER CODE END Includes */
+
+extern TIM_HandleTypeDef htim1;
+
+/* USER CODE BEGIN Private defines */
+/* SG90 servo: 50 Hz PWM (20 ms), pulse 500..2500 us = 0..180 degrees */
+#define SERVO_PWM_FREQ_HZ        50U
+#define SERVO_MIN_PULSE_US       500U
+#define SERVO_MAX_PULSE_US       2500U
+#define SERVO_MAX_ANGLE_DEG      180U
+#define SERVO_CHANNEL_COUNT      4U
+
+#define SERVO_DEFAULT_MIN_ANGLE_DEG     0U
+#define SERVO_DEFAULT_MAX_ANGLE_DEG     180U
+#define SERVO_DEFAULT_CENTER_ANGLE_DEG  90U
+#define SERVO_SELF_TEST_HALF_RANGE_DEG  45U
+
+#define SERVO_DEFAULT_STEP_PERIOD_MS    5U
+#define SERVO_MIN_STEP_PERIOD_MS        1U
+#define SERVO_MAX_STEP_PERIOD_MS        1000U
+#define SERVO_SELF_TEST_SETTLE_MS       100U
+
+/* Smooth acceleration/deceleration: ramp over this many degrees. */
+#define SERVO_ACCEL_DEG                 15U
+#define SERVO_ACCEL_SLOW_FACTOR         4U
+
+/* Trajectory playback queue. */
+#define SERVO_TRAJECTORY_MAX_POINTS     16U
+#define SERVO_TRAJECTORY_TICK_MS        10U
+
+/* If no valid command arrives within this time, motion is stopped and held. */
+#define SERVO_LINK_TIMEOUT_MS           3000U
+
+/* GET_STATUS flags */
+#define SERVO_FLAG_SELF_TEST_RUNNING     0x01U
+#define SERVO_FLAG_EMERGENCY_STOP        0x02U
+#define SERVO_FLAG_LINK_TIMEOUT          0x04U
+#define SERVO_FLAG_PWM_DISABLED          0x08U
+#define SERVO_FLAG_CALIBRATION_DEFAULT   0x10U
+#define SERVO_FLAG_CALIBRATION_MODE      0x20U
+/* USER CODE END Private defines */
+
+void MX_TIM1_Init(void);
+
+void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
+
+/* USER CODE BEGIN Prototypes */
+void Servo_Init(void);
+void Servo_StartSelfTest(void);
+void Servo_Task(void);
+void Servo_LinkActivity(void);
+
+uint8_t Servo_IsSelfTestRunning(void);
+uint8_t Servo_IsEmergencyStopped(void);
+uint8_t Servo_IsCalibrationMode(void);
+uint8_t Servo_GetStatusFlags(void);
+void Servo_SetCalibrationMode(uint8_t enable);
+
+uint8_t Servo_SetTargetAngle(uint8_t servo_index, uint8_t angle_deg);
+uint8_t Servo_GetTargetAngle(uint8_t servo_index);
+uint8_t Servo_GetCurrentAngle(uint8_t servo_index);
+uint8_t Servo_SetSpeed(uint8_t servo_index, uint16_t step_period_ms);
+uint16_t Servo_GetSpeed(uint8_t servo_index);
+
+void Servo_Stop(void);
+void Servo_EmergencyStop(void);
+void Servo_ClearEmergencyStop(void);
+
+uint8_t Servo_SetCalibration(uint8_t servo_index,
+                             uint8_t min_deg,
+                             uint8_t max_deg,
+                             uint8_t center_deg);
+uint8_t Servo_GetCalibration(uint8_t servo_index,
+                             uint8_t *min_deg,
+                             uint8_t *max_deg,
+                             uint8_t *center_deg);
+void Servo_ResetCalibration(uint8_t servo_index);
+uint8_t Servo_SaveCalibration(void);
+
+uint8_t Servo_AppendTrajectoryPoint(uint16_t duration_ms,
+                                    const uint8_t logical_angles[SERVO_CHANNEL_COUNT]);
+uint8_t Servo_StartTrajectory(void);
+uint8_t Servo_ClearTrajectory(void);
+uint8_t Servo_IsTrajectoryRunning(void);
+/* USER CODE END Prototypes */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __TIM_H__ */
