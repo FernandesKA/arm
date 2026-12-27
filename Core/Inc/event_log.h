@@ -26,6 +26,7 @@ extern "C" {
 #define EVENT_CONFIG_SAVED      0x08U
 #define EVENT_STEPPER_ZERO      0x09U
 #define EVENT_STOP              0x0AU
+#define EVENT_FAULT             0x0BU
 
 void EventLog_Init(void);
 void EventLog_Clear(void);

@@ -85,7 +85,15 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  RCC->APB1ENR |= RCC_APB1ENR_PWREN;
+  PWR->CR |= PWR_CR_DBP;
+  RTC->BKP0R = 0xFA17C0DEUL;
+  RTC->BKP1R = (uint32_t)__builtin_return_address(0);
+  RTC->BKP2R = SCB->CFSR;
+  RTC->BKP3R = SCB->HFSR;
+  RTC->BKP4R = SCB->BFAR;
+  RTC->BKP5R = __get_MSP();
+  NVIC_SystemReset();
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {

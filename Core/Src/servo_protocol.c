@@ -52,6 +52,7 @@ static uint16_t telemetry_interval_ms = 0U;
 static uint32_t telemetry_last_tick = 0U;
 static uint8_t telemetry_seq = 0U;
 static uint16_t crc_error_count = 0U;
+static uint8_t ota_reset_requested = 0U;
 
 static int32_t Protocol_ReadInt32LE(const uint8_t *data)
 {
@@ -605,10 +606,21 @@ static void Protocol_HandleFrame(uint8_t cmd,
 
     case PROTO_CMD_TRAJ_START:
     {
-      if (length != 0U)
+      uint8_t loops = 1U;
+
+      if ((length != 0U) && (length != 1U))
       {
         Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
         return;
+      }
+      if (length == 1U)
+      {
+        loops = payload[0];
+        if (loops == 0U)
+        {
+          Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+          return;
+        }
       }
       if (Protocol_CheckMotionAllowed(cmd, seq) == 0U)
       {
@@ -619,7 +631,7 @@ static void Protocol_HandleFrame(uint8_t cmd,
         Protocol_SendStatus(cmd, PROTO_STATUS_BUSY, seq);
         return;
       }
-      if (Servo_StartTrajectory() == 0U)
+      if (Servo_StartTrajectoryLoops(loops) == 0U)
       {
         Protocol_SendStatus(cmd, PROTO_STATUS_TRAJECTORY_EMPTY, seq);
         return;
@@ -1004,6 +1016,121 @@ static void Protocol_HandleFrame(uint8_t cmd,
       return;
     }
 
+    case PROTO_CMD_OTA_ENTER:
+    {
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      __HAL_RCC_PWR_CLK_ENABLE();
+      HAL_PWR_EnableBkUpAccess();
+      RTC->BKP0R = 0x4F544145UL; /* OTA_MAGIC */
+      EventLog_Add(EVENT_BOOT, 0x80U, 0U, HAL_GetTick());
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      ota_reset_requested = 1U;
+      return;
+    }
+
+    case PROTO_CMD_SCENE_SET:
+    {
+      uint8_t angles[SERVO_CHANNEL_COUNT];
+      int32_t stepper_mdeg;
+
+      if (length != 9U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      if (payload[0] >= 4U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      for (uint8_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+      {
+        angles[i] = payload[1U + i];
+        if (angles[i] > SERVO_MAX_ANGLE_DEG)
+        {
+          Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_ANGLE, seq);
+          return;
+        }
+      }
+      stepper_mdeg = Protocol_ReadInt32LE(payload + 5U);
+      if (Servo_SetScene(payload[0], angles, stepper_mdeg) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_SCENE_GET:
+    {
+      uint8_t response[10];
+      uint8_t angles[SERVO_CHANNEL_COUNT];
+      int32_t stepper_mdeg;
+
+      if (length != 1U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      if ((payload[0] >= 4U) ||
+          (Servo_GetScene(payload[0], angles, &stepper_mdeg) == 0U))
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      response[0] = PROTO_STATUS_OK;
+      response[1] = payload[0];
+      for (uint8_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+      {
+        response[2U + i] = angles[i];
+      }
+      Protocol_WriteInt32LE(&response[6], stepper_mdeg);
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 10U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_SCENE_APPLY:
+    {
+      uint8_t angles[SERVO_CHANNEL_COUNT];
+      int32_t stepper_mdeg;
+
+      if (length != 1U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      if ((payload[0] >= 4U) ||
+          (Servo_GetScene(payload[0], angles, &stepper_mdeg) == 0U))
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      if (Protocol_CheckMotionAllowed(cmd, seq) == 0U)
+      {
+        return;
+      }
+      for (uint8_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+      {
+        if (Servo_SetTargetAngle(i, angles[i]) == 0U)
+        {
+          Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_ANGLE, seq);
+          return;
+        }
+      }
+      if (Stepper_MoveToMilliDeg(stepper_mdeg) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_ANGLE, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
     case PROTO_CMD_GET_EVENT_COUNT:
     {
       uint8_t response[3];
@@ -1062,6 +1189,52 @@ static void Protocol_HandleFrame(uint8_t cmd,
       }
       EventLog_Clear();
       Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_GET_FAULT:
+    {
+      uint8_t response[14];
+      uint8_t valid;
+      uint32_t pc;
+      uint32_t cfsr;
+      uint32_t bfar;
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      Servo_GetFault(&valid, &pc, &cfsr, &bfar);
+      response[0] = PROTO_STATUS_OK;
+      response[1] = valid;
+      Protocol_WriteInt32LE(&response[2], (int32_t)pc);
+      Protocol_WriteInt32LE(&response[6], (int32_t)cfsr);
+      Protocol_WriteInt32LE(&response[10], (int32_t)bfar);
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 14U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_GET_PERF:
+    {
+      uint8_t response[9];
+      uint16_t stack_used;
+      uint16_t cpu_load;
+      uint32_t uptime;
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      Servo_GetPerf(&stack_used, &cpu_load, &uptime);
+      response[0] = PROTO_STATUS_OK;
+      response[1] = (uint8_t)(stack_used & 0xFFU);
+      response[2] = (uint8_t)((stack_used >> 8) & 0xFFU);
+      response[3] = (uint8_t)(cpu_load & 0xFFU);
+      response[4] = (uint8_t)((cpu_load >> 8) & 0xFFU);
+      Protocol_WriteInt32LE(&response[5], (int32_t)uptime);
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 9U, seq, 1U);
       return;
     }
 
@@ -1233,6 +1406,17 @@ void Protocol_Init(void)
   telemetry_last_tick = 0U;
   telemetry_seq = 0U;
   crc_error_count = 0U;
+  ota_reset_requested = 0U;
+}
+
+uint8_t Protocol_ConsumeResetRequest(void)
+{
+  if (ota_reset_requested != 0U)
+  {
+    ota_reset_requested = 0U;
+    return 1U;
+  }
+  return 0U;
 }
 
 void Protocol_Task(void)

@@ -479,7 +479,7 @@ class ServoGui:
         self.ser = ser
         self.connected = True
         self.pending.clear()
-        self.tx_seq = 0
+        self.tx_seq = time.monotonic_ns() & 0xFF
         self.connect_button_text.set("Disconnect")
         self.port_combo.configure(state=tk.DISABLED)
         self.log(f"Connected to {port} at {BAUDRATE} baud")

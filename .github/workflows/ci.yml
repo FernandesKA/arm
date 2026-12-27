@@ -28,3 +28,24 @@ jobs:
         run: |
           PATH=/usr/bin:/bin cmake --preset Release
           PATH=/usr/bin:/bin cmake --build --preset Release
+
+      - name: Prepare binaries
+        run: |
+          /usr/bin/arm-none-eabi-objcopy -O binary build/Debug/arm.elf build/Debug/arm.bin
+          /usr/bin/arm-none-eabi-objcopy -O binary build/Debug/bootloader.elf build/Debug/bootloader.bin
+          /usr/bin/arm-none-eabi-objcopy -O binary build/Release/arm.elf build/Release/arm.bin
+          /usr/bin/arm-none-eabi-objcopy -O binary build/Release/bootloader.elf build/Release/bootloader.bin
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: |
+            build/Debug/arm.elf
+            build/Debug/arm.bin
+            build/Debug/bootloader.elf
+            build/Debug/bootloader.bin
+            build/Release/arm.elf
+            build/Release/arm.bin
+            build/Release/bootloader.elf
+            build/Release/bootloader.bin

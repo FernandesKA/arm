@@ -79,7 +79,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  __enable_irq();
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -119,6 +119,16 @@ int main(void)
     /* USER CODE BEGIN 3 */
     HAL_IWDG_Refresh(&hiwdg);
     Protocol_Task();
+    if (Protocol_ConsumeResetRequest() != 0U)
+    {
+      uint32_t guard = 100000U;
+      while ((Uart_IsTxIdle() == 0U) && (guard > 0U))
+      {
+        guard--;
+      }
+      __disable_irq();
+      NVIC_SystemReset();
+    }
   }
   /* USER CODE END 3 */
 }

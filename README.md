@@ -144,9 +144,28 @@ Host unit-тесты (не требуют STM32):
 
 ## Прошивка
 
+Прошивка разделена на две части:
+- `bootloader.elf` — загрузчик в секторах 0–1 (`0x08000000..0x08007FFF`, ~2.5 КБ);
+- `arm.elf` — приложение в секторах 2–6 (`0x08008000..0x0805FFFF`, до 352 КБ).
+
+Первичная прошивка через ST-Link (загрузчик + приложение):
+
 ```sh
+openocd -f openocd.cfg -c "program build/Debug/bootloader.elf verify reset exit"
 openocd -f openocd.cfg -c "program build/Debug/arm.elf verify reset exit"
 ```
+
+Обновление приложения по UART (OTA) без ST-Link — через CLI:
+
+```sh
+python3 tools/servo_cli.py -p /dev/ttyUSB0 ota build/Debug/arm.bin
+```
+
+(`arm.bin` можно получить: `arm-none-eabi-objcopy -O binary build/Debug/arm.elf build/Debug/arm.bin`).
+Команда `OTA_ENTER` (0x29) записывает magic в RTC BKP0R и перезагружает МК в
+загрузчик; загрузчик стирает сектора 2–6, принимает образ чанками по 12 байт,
+проверяет CRC32 и возвращает управление приложению. Загрузчик использует
+HSI 16 МГц и USART1 PA15/PB3, 115200 8N1.
 
 Отладка: `openocd -f openocd.cfg`, затем `/usr/bin/arm-none-eabi-gdb build/Debug/arm.elf`,
 `target extended-remote :3333`. В VS Code настроены "Debug (OpenOCD + ST-Link)",
@@ -171,6 +190,17 @@ wizard через Calibration mode), траектории (очередь, со�
 GUI раз в секунду отправляет keepalive `PING`, чтобы длительное движение не
 прерывалось command timeout.
 
+### Виртуальное устройство
+
+`tools/servo_sim.py` поднимает виртуальный контроллер на PTY (протокол v2:
+статус, цели, скорости, калибровка, шаговик, лимиты, события, диагностика,
+сцены, телеметрия). Можно подключать GUI/CLI без железа:
+
+```sh
+python3 tools/servo_sim.py --link /tmp/servo_sim
+python3 tools/servo_gui.py    # выбрать порт /tmp/servo_sim
+```
+
 ### CLI
 
 `tools/servo_cli.py` — консольный клиент протокола для скриптов и автоматизации
@@ -191,6 +221,11 @@ python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-config
 python3 tools/servo_cli.py -p /dev/ttyUSB0 diag
 python3 tools/servo_cli.py -p /dev/ttyUSB0 events
 python3 tools/servo_cli.py -p /dev/ttyUSB0 clear-events
+python3 tools/servo_cli.py -p /dev/ttyUSB0 fault
+python3 tools/servo_cli.py -p /dev/ttyUSB0 perf
+python3 tools/servo_cli.py -p /dev/ttyUSB0 scene-set 0 90 45 135 90 0
+python3 tools/servo_cli.py -p /dev/ttyUSB0 scene-apply 0
+python3 tools/servo_cli.py -p /dev/ttyUSB0 traj-start --loops 3
 python3 tools/servo_cli.py -p /dev/ttyUSB0 save
 ```
 
@@ -265,6 +300,12 @@ CRC считается по `command, length, sequence, payload`. Ответ: `c
 | 0x26 | GET_EVENT_COUNT | `[]` → `[status, count u16]` |
 | 0x27 | GET_EVENT | `[index u16]` → `[status, index u16, tick u32, type, arg0, arg1]` |
 | 0x28 | CLEAR_EVENTS | `[]` → `[status]` |
+| 0x29 | OTA_ENTER | `[]` → `[status]`, перезагрузка в загрузчик |
+| 0x2A | SCENE_SET | `[slot 0..3, ch1..4, stepper_mdeg i32]` → `[status]` |
+| 0x2B | SCENE_GET | `[slot]` → `[status, slot, ch1..4, stepper_mdeg i32]` |
+| 0x2C | SCENE_APPLY | `[slot]` → `[status]` |
+| 0x2D | GET_FAULT | `[]` → `[status, valid, pc u32, cfsr u32, bfar u32]` |
+| 0x2E | GET_PERF | `[]` → `[status, stack_used u16, cpu_load_permille u16, uptime_s u32]` |
 
 ### Статусы
 
@@ -344,4 +385,5 @@ CMakeLists.txt           корневой CMake (stepper.c и servo_protocol.c �
 ## Версия
 
 - Протокол: v2
-- Прошивка: 0.9.0
+- Прошивка: 0.11.0
+- Загрузчик: 1.0.0 (bootloader, 0x08000000, 32 КБ)

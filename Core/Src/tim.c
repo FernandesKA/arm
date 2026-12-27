@@ -64,6 +64,28 @@ typedef struct
 
 _Static_assert(sizeof(ServoCalibrationBlobV4) == 64U, "unexpected v4 blob size");
 
+typedef struct
+{
+  uint32_t magic;
+  uint16_t version;
+  uint16_t crc;
+  uint8_t entries[SERVO_CHANNEL_COUNT][8];
+  uint16_t command_timeout_ms;
+  uint16_t watchdog_timeout_ms;
+  uint16_t stepper_step_period_ms;
+  uint8_t max_active_channels;
+  uint8_t stepper_restore_position;
+  int32_t stepper_min_mdeg;
+  int32_t stepper_max_mdeg;
+  int32_t stepper_saved_pos_steps;
+  uint16_t stepper_steps_per_rev;
+  uint16_t reserved;
+  uint8_t scene_servo[4][SERVO_CHANNEL_COUNT];
+  int32_t scene_stepper_mdeg[4];
+} ServoCalibrationBlobV5;
+
+_Static_assert(sizeof(ServoCalibrationBlobV5) == 96U, "unexpected v5 blob size");
+
 /* v3 blob (kept for backward-compatible loading). */
 typedef struct
 {
@@ -107,10 +129,13 @@ typedef struct
 } ServoTrajectoryPoint;
 
 #define SERVO_CAL_MAGIC          0x4C414353UL /* "SCAL" */
-#define SERVO_CAL_VERSION        4U
+#define SERVO_CAL_VERSION        5U
+#define SERVO_CAL_VERSION_V4     4U
 #define SERVO_CAL_VERSION_V3     3U
 #define SERVO_CAL_VERSION_V2     2U
 #define SERVO_CAL_VERSION_V1     1U
+#define SERVO_SCENE_COUNT        4U
+#define SERVO_CAL_V5_CRC_LEN     (sizeof(ServoCalibrationBlobV5) - 8U)
 #define SERVO_CAL_V4_CRC_LEN     (sizeof(ServoCalibrationBlobV4) - 8U)
 #define SERVO_CAL_V3_CRC_LEN     (sizeof(ServoCalibrationBlobV3) - 8U)
 /* Last 128 KB Flash sector (sector 7), separate from the firmware image. */
@@ -150,11 +175,22 @@ static volatile uint16_t watchdog_trip_count = 0U;
 static volatile uint16_t estop_count = 0U;
 static uint8_t reset_cause = 0U;
 static uint8_t led_on = 0U;
+static uint8_t fault_valid = 0U;
+static uint32_t fault_pc = 0U;
+static uint32_t fault_cfsr = 0U;
+static uint32_t fault_bfar = 0U;
+static uint32_t min_stack_ptr = 0xFFFFFFFFUL;
+static uint64_t busy_cycles_acc = 0U;
+static uint16_t cpu_load_permille = 0U;
+static uint16_t perf_tick_count = 0U;
+extern uint32_t _estack;
 
 static volatile uint8_t emergency_stop_active = 0U;
 static volatile uint8_t pwm_disabled = 0U;
 static uint8_t calibration_default = 1U;
 static volatile uint8_t calibration_mode = 0U;
+static uint8_t scene_servo[SERVO_SCENE_COUNT][SERVO_CHANNEL_COUNT];
+static int32_t scene_stepper_mdeg[SERVO_SCENE_COUNT];
 
 static ServoTrajectoryPoint traj_points[SERVO_TRAJECTORY_MAX_POINTS];
 static uint8_t traj_head = 0U;
@@ -164,6 +200,9 @@ static volatile uint8_t traj_running = 0U;
 static uint32_t traj_point_tick = 0U;
 static uint32_t traj_step_tick = 0U;
 static uint16_t traj_duration_ms = 0U;
+static uint8_t traj_loop_remaining = 1U;
+static uint8_t traj_loop_start = 0U;
+static uint8_t traj_loop_size = 0U;
 static float traj_start_angles[SERVO_CHANNEL_COUNT];
 static float traj_target_angles[SERVO_CHANNEL_COUNT];
 
@@ -398,6 +437,37 @@ uint8_t Servo_GetResetCause(void)
   return reset_cause;
 }
 
+void Servo_GetFault(uint8_t *valid, uint32_t *pc, uint32_t *cfsr, uint32_t *bfar)
+{
+  if (valid != NULL) { *valid = fault_valid; }
+  if (pc != NULL) { *pc = fault_pc; }
+  if (cfsr != NULL) { *cfsr = fault_cfsr; }
+  if (bfar != NULL) { *bfar = fault_bfar; }
+}
+
+void Servo_GetPerf(uint16_t *stack_used, uint16_t *cpu_load_out, uint32_t *uptime_s)
+{
+  uint32_t primask = Servo_Lock();
+  if (stack_used != NULL)
+  {
+    uint32_t used = 0U;
+    if (min_stack_ptr != 0xFFFFFFFFUL)
+    {
+      used = (uint32_t)((uint32_t)(&_estack) - min_stack_ptr);
+    }
+    *stack_used = (used > 0xFFFFU) ? 0xFFFFU : (uint16_t)used;
+  }
+  if (cpu_load_out != NULL)
+  {
+    *cpu_load_out = cpu_load_permille;
+  }
+  if (uptime_s != NULL)
+  {
+    *uptime_s = servo_tick_ms / 1000U;
+  }
+  Servo_Unlock(primask);
+}
+
 static float Servo_MaxSpeedDps(const ServoState *servo)
 {
   return 1000.0f / (float)servo->step_period_ms;
@@ -585,11 +655,14 @@ static void Servo_SetDefaultCalibration(void)
 
 static uint8_t Servo_LoadCalibration(void)
 {
-  const ServoCalibrationBlobV4 *blob = (const ServoCalibrationBlobV4 *)SERVO_CAL_FLASH_ADDR;
+  const ServoCalibrationBlobV5 *blob = (const ServoCalibrationBlobV5 *)SERVO_CAL_FLASH_ADDR;
   uint8_t values[SERVO_CHANNEL_COUNT][3];
   uint16_t speeds[SERVO_CHANNEL_COUNT];
   uint8_t load_settings = 0U;
   uint8_t load_stepper_v4 = 0U;
+  uint8_t load_scenes = 0U;
+  uint8_t loaded_scene_servo[SERVO_SCENE_COUNT][SERVO_CHANNEL_COUNT];
+  int32_t loaded_scene_stepper[SERVO_SCENE_COUNT];
   uint16_t loaded_cmd_timeout = SERVO_LINK_TIMEOUT_MS;
   uint16_t loaded_wd_timeout = SERVO_WATCHDOG_TIMEOUT_MS;
   uint16_t loaded_stepper_period = STEPPER_DEFAULT_STEP_PERIOD_MS;
@@ -597,9 +670,12 @@ static uint8_t Servo_LoadCalibration(void)
 
   if (blob->magic == SERVO_CAL_MAGIC)
   {
-    if (blob->version == SERVO_CAL_VERSION)
+    if ((blob->version == SERVO_CAL_VERSION) || (blob->version == SERVO_CAL_VERSION_V4))
     {
-      if (blob->crc != Servo_LogicCrc16((const uint8_t *)blob->entries, (uint16_t)SERVO_CAL_V4_CRC_LEN))
+      uint16_t crc_len = (blob->version == SERVO_CAL_VERSION) ?
+                             (uint16_t)SERVO_CAL_V5_CRC_LEN :
+                             (uint16_t)SERVO_CAL_V4_CRC_LEN;
+      if (blob->crc != Servo_LogicCrc16((const uint8_t *)blob->entries, crc_len))
       {
         return 0U;
       }
@@ -647,6 +723,28 @@ static uint8_t Servo_LoadCalibration(void)
       loaded_max_active = blob->max_active_channels;
       load_settings = 1U;
       load_stepper_v4 = 1U;
+
+      if (blob->version == SERVO_CAL_VERSION)
+      {
+        for (uint32_t slot = 0U; slot < SERVO_SCENE_COUNT; slot++)
+        {
+          for (uint32_t ch = 0U; ch < SERVO_CHANNEL_COUNT; ch++)
+          {
+            if (blob->scene_servo[slot][ch] > SERVO_MAX_ANGLE_DEG)
+            {
+              return 0U;
+            }
+            loaded_scene_servo[slot][ch] = blob->scene_servo[slot][ch];
+          }
+          if ((blob->scene_stepper_mdeg[slot] < -STEPPER_MAX_LIMIT_MDEG) ||
+              (blob->scene_stepper_mdeg[slot] > STEPPER_MAX_LIMIT_MDEG))
+          {
+            return 0U;
+          }
+          loaded_scene_stepper[slot] = blob->scene_stepper_mdeg[slot];
+        }
+        load_scenes = 1U;
+      }
     }
     else if (blob->version == SERVO_CAL_VERSION_V3)
     {
@@ -792,6 +890,18 @@ static uint8_t Servo_LoadCalibration(void)
       }
     }
   }
+
+  if (load_scenes != 0U)
+  {
+    for (uint32_t slot = 0U; slot < SERVO_SCENE_COUNT; slot++)
+    {
+      for (uint32_t ch = 0U; ch < SERVO_CHANNEL_COUNT; ch++)
+      {
+        scene_servo[slot][ch] = loaded_scene_servo[slot][ch];
+      }
+      scene_stepper_mdeg[slot] = loaded_scene_stepper[slot];
+    }
+  }
   return 1U;
 }
 
@@ -804,6 +914,9 @@ static void Servo_ResetTrajectoryState(void)
   traj_duration_ms = 0U;
   traj_point_tick = 0U;
   traj_step_tick = 0U;
+  traj_loop_remaining = 1U;
+  traj_loop_start = 0U;
+  traj_loop_size = 0U;
 }
 
 static uint8_t Servo_LogicalToRaw(uint8_t servo_index, uint8_t logical_deg);
@@ -937,10 +1050,20 @@ static void Servo_UpdateTrajectory(uint32_t now)
     }
     if (traj_count == 0U)
     {
-      traj_running = 0U;
-      for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+      if ((traj_loop_remaining > 1U) && (traj_loop_size > 0U))
       {
-        servos[i].target = servos[i].current;
+        traj_loop_remaining--;
+        traj_head = traj_loop_start;
+        traj_count = traj_loop_size;
+        Servo_TrajectoryStartPoint(now);
+      }
+      else
+      {
+        traj_running = 0U;
+        for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+        {
+          servos[i].target = servos[i].current;
+        }
       }
     }
     else
@@ -1259,6 +1382,13 @@ static void Servo_UpdateLed(uint32_t now)
 static void Servo_Tick1ms(void)
 {
   uint32_t now = ++servo_tick_ms;
+  uint32_t start_cycles = DWT->CYCCNT;
+  uint32_t sp = __get_MSP();
+
+  if (sp < min_stack_ptr)
+  {
+    min_stack_ptr = sp;
+  }
 
   Stepper_Tick1ms();
   Servo_CheckLinkState(now);
@@ -1277,6 +1407,16 @@ static void Servo_Tick1ms(void)
 
   Servo_UpdateSelfTest(now);
   Servo_UpdateLed(now);
+
+  busy_cycles_acc += (uint64_t)(DWT->CYCCNT - start_cycles);
+  perf_tick_count++;
+  if (perf_tick_count >= 1000U)
+  {
+    uint64_t load = (busy_cycles_acc * 1000U) / 96000000ULL;
+    cpu_load_permille = (load > 0xFFFFU) ? 0xFFFFU : (uint16_t)load;
+    busy_cycles_acc = 0U;
+    perf_tick_count = 0U;
+  }
 }
 
 static void Servo_InitTickTimer(void)
@@ -1421,6 +1561,14 @@ void Servo_Init(void)
   (void)Stepper_SetStepsPerRev((uint16_t)STEPPER_HALF_STEPS_PER_REV);
   (void)Stepper_SetLimits(STEPPER_DEFAULT_MIN_MDEG, STEPPER_DEFAULT_MAX_MDEG);
   (void)Stepper_SetRestorePosition(0U);
+  for (uint32_t slot = 0U; slot < SERVO_SCENE_COUNT; slot++)
+  {
+    for (uint32_t ch = 0U; ch < SERVO_CHANNEL_COUNT; ch++)
+    {
+      scene_servo[slot][ch] = 90U;
+    }
+    scene_stepper_mdeg[slot] = 0;
+  }
   Servo_ResetTrajectoryState();
 
   if (Servo_LoadCalibration() != 0U)
@@ -1444,8 +1592,28 @@ void Servo_Init(void)
   }
 
   Servo_CaptureResetCause();
+  __HAL_RCC_PWR_CLK_ENABLE();
+  HAL_PWR_EnableBkUpAccess();
+  if (RTC->BKP0R == 0xFA17C0DEUL)
+  {
+    fault_valid = 1U;
+    fault_pc = RTC->BKP1R;
+    fault_cfsr = RTC->BKP2R;
+    fault_bfar = RTC->BKP4R;
+  }
   EventLog_Init();
   EventLog_Add(EVENT_BOOT, reset_cause, 0U, HAL_GetTick());
+  if (fault_valid != 0U)
+  {
+    EventLog_Add(EVENT_FAULT, (uint8_t)(fault_cfsr & 0xFFU), 0U, HAL_GetTick());
+  }
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0U;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  min_stack_ptr = __get_MSP();
+  busy_cycles_acc = 0U;
+  cpu_load_permille = 0U;
+  perf_tick_count = 0U;
   Servo_InitTickTimer();
 }
 
@@ -1922,8 +2090,8 @@ uint8_t Servo_GetCalibration(uint8_t servo_index,
 
 uint8_t Servo_SaveCalibration(void)
 {
-  ServoCalibrationBlobV4 blob;
-  uint32_t words[sizeof(ServoCalibrationBlobV4) / sizeof(uint32_t)];
+  ServoCalibrationBlobV5 blob;
+  uint32_t words[sizeof(ServoCalibrationBlobV5) / sizeof(uint32_t)];
   FLASH_EraseInitTypeDef erase = {0};
   uint32_t sector_error = 0U;
   uint8_t ok = 1U;
@@ -1953,9 +2121,36 @@ uint8_t Servo_SaveCalibration(void)
   blob.stepper_saved_pos_steps = Stepper_GetPositionSteps();
   blob.stepper_steps_per_rev = Stepper_GetStepsPerRev();
   blob.reserved = 0U;
+  for (uint32_t slot = 0U; slot < SERVO_SCENE_COUNT; slot++)
+  {
+    for (uint32_t ch = 0U; ch < SERVO_CHANNEL_COUNT; ch++)
+    {
+      blob.scene_servo[slot][ch] = scene_servo[slot][ch];
+    }
+    blob.scene_stepper_mdeg[slot] = scene_stepper_mdeg[slot];
+  }
   Servo_Unlock(primask);
-  blob.crc = Servo_LogicCrc16((const uint8_t *)blob.entries, (uint16_t)SERVO_CAL_V4_CRC_LEN);
+  blob.crc = Servo_LogicCrc16((const uint8_t *)blob.entries, (uint16_t)SERVO_CAL_V5_CRC_LEN);
   memcpy(words, &blob, sizeof(blob));
+
+  {
+    const uint8_t *stored_bytes = (const uint8_t *)SERVO_CAL_FLASH_ADDR;
+    const uint8_t *new_bytes = (const uint8_t *)&blob;
+    uint8_t identical = 1U;
+    for (uint32_t i = 0U; i < sizeof(blob); i++)
+    {
+      if (stored_bytes[i] != new_bytes[i])
+      {
+        identical = 0U;
+        break;
+      }
+    }
+    if (identical != 0U)
+    {
+      calibration_default = 0U;
+      return 1U;
+    }
+  }
 
   HAL_FLASH_Unlock();
   __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR |
@@ -2044,9 +2239,14 @@ uint8_t Servo_AppendTrajectoryPoint(uint16_t duration_ms,
 
 uint8_t Servo_StartTrajectory(void)
 {
+  return Servo_StartTrajectoryLoops(1U);
+}
+
+uint8_t Servo_StartTrajectoryLoops(uint8_t loops)
+{
   uint32_t primask = Servo_Lock();
 
-  if ((traj_running != 0U) || (traj_count == 0U) ||
+  if ((loops == 0U) || (traj_running != 0U) || (traj_count == 0U) ||
       (self_test_running != 0U) || (emergency_stop_active != 0U) ||
       (pwm_disabled != 0U))
   {
@@ -2056,7 +2256,60 @@ uint8_t Servo_StartTrajectory(void)
 
   traj_running = 1U;
   link_timeout_fault = 0U;
+  traj_loop_remaining = loops;
+  traj_loop_start = traj_head;
+  traj_loop_size = traj_count;
   Servo_TrajectoryStartPoint(servo_tick_ms);
+  Servo_Unlock(primask);
+  return 1U;
+}
+
+uint8_t Servo_SetScene(uint8_t slot,
+                       const uint8_t angles[SERVO_CHANNEL_COUNT],
+                       int32_t stepper_mdeg)
+{
+  uint32_t primask;
+
+  if ((slot >= SERVO_SCENE_COUNT) || (angles == NULL) ||
+      (stepper_mdeg < -STEPPER_MAX_LIMIT_MDEG) ||
+      (stepper_mdeg > STEPPER_MAX_LIMIT_MDEG))
+  {
+    return 0U;
+  }
+  for (uint32_t ch = 0U; ch < SERVO_CHANNEL_COUNT; ch++)
+  {
+    if (angles[ch] > SERVO_MAX_ANGLE_DEG)
+    {
+      return 0U;
+    }
+  }
+
+  primask = Servo_Lock();
+  for (uint32_t ch = 0U; ch < SERVO_CHANNEL_COUNT; ch++)
+  {
+    scene_servo[slot][ch] = angles[ch];
+  }
+  scene_stepper_mdeg[slot] = stepper_mdeg;
+  Servo_Unlock(primask);
+  return 1U;
+}
+
+uint8_t Servo_GetScene(uint8_t slot,
+                       uint8_t angles[SERVO_CHANNEL_COUNT],
+                       int32_t *stepper_mdeg)
+{
+  uint32_t primask;
+
+  if ((slot >= SERVO_SCENE_COUNT) || (angles == NULL) || (stepper_mdeg == NULL))
+  {
+    return 0U;
+  }
+  primask = Servo_Lock();
+  for (uint32_t ch = 0U; ch < SERVO_CHANNEL_COUNT; ch++)
+  {
+    angles[ch] = scene_servo[slot][ch];
+  }
+  *stepper_mdeg = scene_stepper_mdeg[slot];
   Servo_Unlock(primask);
   return 1U;
 }

@@ -46,6 +46,7 @@ uint8_t Uart_ReadByte(uint8_t *byte);
 void Uart_Write(const uint8_t *data, uint16_t length);
 void Uart_GetCounters(uint16_t *rx_overflow, uint16_t *tx_dropped);
 uint8_t Uart_HasTxOverflow(void);
+uint8_t Uart_IsTxIdle(void);
 /* USER CODE END Prototypes */
 
 #ifdef __cplusplus

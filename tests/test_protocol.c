@@ -173,6 +173,23 @@ void Servo_GetDiag(uint16_t *lt, uint16_t *wt, uint16_t *es)
   if (es != NULL) { *es = mock_estops; }
 }
 uint8_t Servo_GetResetCause(void) { return mock_reset_cause; }
+static uint8_t mock_fault_valid = 0U;
+static uint32_t mock_fault_pc = 0U;
+static uint32_t mock_fault_cfsr = 0U;
+static uint32_t mock_fault_bfar = 0U;
+void Servo_GetFault(uint8_t *valid, uint32_t *pc, uint32_t *cfsr, uint32_t *bfar)
+{
+  if (valid != NULL) { *valid = mock_fault_valid; }
+  if (pc != NULL) { *pc = mock_fault_pc; }
+  if (cfsr != NULL) { *cfsr = mock_fault_cfsr; }
+  if (bfar != NULL) { *bfar = mock_fault_bfar; }
+}
+void Servo_GetPerf(uint16_t *stack_used, uint16_t *cpu_load, uint32_t *uptime_s)
+{
+  if (stack_used != NULL) { *stack_used = 512U; }
+  if (cpu_load != NULL) { *cpu_load = 25U; }
+  if (uptime_s != NULL) { *uptime_s = 1234U; }
+}
 uint8_t Servo_AppendTrajectoryPoint(uint16_t duration_ms, const uint8_t angles[4])
 {
   (void)duration_ms; (void)angles;
@@ -180,6 +197,27 @@ uint8_t Servo_AppendTrajectoryPoint(uint16_t duration_ms, const uint8_t angles[4
   return 1U;
 }
 uint8_t Servo_StartTrajectory(void) { mock_traj = 1U; mock_start_traj_calls++; return 1U; }
+uint8_t Servo_StartTrajectoryLoops(uint8_t loops)
+{
+  if (loops == 0U) { return 0U; }
+  mock_traj = 1U; mock_start_traj_calls++; return 1U;
+}
+static uint8_t mock_scene_servo[4][4];
+static int32_t mock_scene_stepper[4];
+uint8_t Servo_SetScene(uint8_t slot, const uint8_t angles[4], int32_t stepper_mdeg)
+{
+  if (slot >= 4U) { return 0U; }
+  memcpy(mock_scene_servo[slot], angles, 4U);
+  mock_scene_stepper[slot] = stepper_mdeg;
+  return 1U;
+}
+uint8_t Servo_GetScene(uint8_t slot, uint8_t angles[4], int32_t *stepper_mdeg)
+{
+  if (slot >= 4U) { return 0U; }
+  memcpy(angles, mock_scene_servo[slot], 4U);
+  *stepper_mdeg = mock_scene_stepper[slot];
+  return 1U;
+}
 uint8_t Servo_ClearTrajectory(void) { mock_traj = 0U; mock_clear_traj_calls++; return 1U; }
 uint8_t Servo_IsTrajectoryRunning(void) { return mock_traj; }
 

@@ -103,6 +103,8 @@ uint8_t Servo_GetMaxActiveChannels(void);
 
 void Servo_GetDiag(uint16_t *link_timeouts, uint16_t *watchdog_trips, uint16_t *estops);
 uint8_t Servo_GetResetCause(void);
+void Servo_GetFault(uint8_t *valid, uint32_t *pc, uint32_t *cfsr, uint32_t *bfar);
+void Servo_GetPerf(uint16_t *stack_used, uint16_t *cpu_load_permille, uint32_t *uptime_s);
 
 uint8_t Servo_SetTargetAngle(uint8_t servo_index, uint8_t angle_deg);
 uint8_t Servo_GetTargetAngle(uint8_t servo_index);
@@ -128,6 +130,14 @@ uint8_t Servo_SaveCalibration(void);
 uint8_t Servo_AppendTrajectoryPoint(uint16_t duration_ms,
                                     const uint8_t logical_angles[SERVO_CHANNEL_COUNT]);
 uint8_t Servo_StartTrajectory(void);
+uint8_t Servo_StartTrajectoryLoops(uint8_t loops);
+
+uint8_t Servo_SetScene(uint8_t slot,
+                       const uint8_t angles[SERVO_CHANNEL_COUNT],
+                       int32_t stepper_mdeg);
+uint8_t Servo_GetScene(uint8_t slot,
+                       uint8_t angles[SERVO_CHANNEL_COUNT],
+                       int32_t *stepper_mdeg);
 uint8_t Servo_ClearTrajectory(void);
 uint8_t Servo_IsTrajectoryRunning(void);
 /* USER CODE END Prototypes */

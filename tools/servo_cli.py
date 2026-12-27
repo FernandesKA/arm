@@ -65,6 +65,20 @@ CMD_STEPPER_GET_CONFIG = 0x25
 CMD_GET_EVENT_COUNT = 0x26
 CMD_GET_EVENT = 0x27
 CMD_CLEAR_EVENTS = 0x28
+CMD_OTA_ENTER = 0x29
+CMD_SCENE_SET = 0x2A
+CMD_SCENE_GET = 0x2B
+CMD_SCENE_APPLY = 0x2C
+CMD_GET_FAULT = 0x2D
+CMD_GET_PERF = 0x2E
+
+BOOT_CMD_INFO = 0x01
+BOOT_CMD_BEGIN = 0x02
+BOOT_CMD_DATA = 0x03
+BOOT_CMD_END = 0x04
+BOOT_CMD_EXIT = 0x05
+OTA_MAX_SIZE = 0x58000
+OTA_CHUNK = 12
 
 EVENT_TYPE_TEXT = {
     0x01: "boot",
@@ -173,7 +187,9 @@ class SerialLink:
             raise LinkError("pyserial is required: python3 -m pip install pyserial") from exc
         self.ser = serial.Serial(port, baud, timeout=0.05, write_timeout=0.5)
         self.timeout = timeout
-        self.seq = 0
+        # Start at a pseudo-random sequence number: the firmware caches recent
+        # responses by (seq, cmd), so restarting from 0 would replay stale data.
+        self.seq = int(time.monotonic_ns()) & 0xFF
         self.buffer = bytearray()
 
     def close(self) -> None:
@@ -316,8 +332,10 @@ def cmd_traj_point(link, args):
 
 
 def cmd_traj_start(link, args):
-    link.request_status(CMD_TRAJ_START)
-    print("trajectory started")
+    loops = getattr(args, "loops", 1)
+    payload = bytes([loops]) if loops > 1 else b""
+    link.request_status(CMD_TRAJ_START, payload)
+    print(f"trajectory started (loops={loops})")
 
 
 def cmd_traj_clear(link, args):
@@ -463,6 +481,48 @@ def cmd_stepper_config(link, args):
     )
 
 
+def cmd_scene_set(link, args):
+    angles = args.angles
+    if any(a < 0 or a > 180 for a in angles):
+        raise LinkError("servo angles must be 0..180")
+    mdeg = int(round(args.stepper_deg * 1000.0))
+    payload = bytes([args.slot] + list(angles)) + struct.pack("<i", mdeg)
+    link.request_status(CMD_SCENE_SET, payload)
+    print(f"Scene {args.slot} saved (run 'save' to persist in flash)")
+
+
+def cmd_scene_get(link, args):
+    p = link.request_status(CMD_SCENE_GET, bytes([args.slot]))
+    require_len(p, 9)
+    angles = list(p[1:5])
+    mdeg = struct.unpack_from("<i", p, 5)[0]
+    print(f"Scene {p[0]}: servos={angles}, stepper={mdeg / 1000.0:.3f} deg")
+
+
+def cmd_scene_apply(link, args):
+    link.request_status(CMD_SCENE_APPLY, bytes([args.slot]))
+    print(f"Scene {args.slot} applied")
+
+
+def cmd_fault(link, args):
+    p = link.request_status(CMD_GET_FAULT)
+    require_len(p, 13)
+    valid = p[0]
+    pc, cfsr, bfar = struct.unpack_from("<III", p, 1)
+    print(f"fault_valid={valid} pc=0x{pc:08X} cfsr=0x{cfsr:08X} bfar=0x{bfar:08X}")
+
+
+def cmd_perf(link, args):
+    p = link.request_status(CMD_GET_PERF)
+    require_len(p, 8)
+    stack_used, cpu_load = struct.unpack_from("<HH", p, 0)
+    uptime = struct.unpack_from("<I", p, 4)[0]
+    print(
+        f"stack_used={stack_used} bytes, cpu_load={cpu_load / 10.0:.1f}%, "
+        f"uptime={uptime} s"
+    )
+
+
 def cmd_events(link, args):
     p = link.request_status(CMD_GET_EVENT_COUNT)
     require_len(p, 2)
@@ -484,6 +544,64 @@ def cmd_events(link, args):
 def cmd_clear_events(link, args):
     link.request_status(CMD_CLEAR_EVENTS)
     print("Event log cleared")
+
+
+def cmd_ota(link, args):
+    import zlib
+
+    with open(args.firmware, "rb") as handle:
+        image = bytearray(handle.read())
+    if not image:
+        raise LinkError("firmware file is empty")
+    while len(image) % 4 != 0:
+        image.append(0xFF)
+    if len(image) > OTA_MAX_SIZE:
+        raise LinkError(f"firmware too large: {len(image)} > {OTA_MAX_SIZE}")
+    crc = zlib.crc32(image) & 0xFFFFFFFF
+
+    print("Entering bootloader...")
+    try:
+        link.request_status(CMD_OTA_ENTER)
+    except LinkError:
+        pass
+    time.sleep(0.5)
+    link.buffer.clear()
+    link.ser.reset_input_buffer()
+
+    link.timeout = max(link.timeout, 10.0)
+    info = None
+    for _ in range(10):
+        try:
+            info = link.request_status(BOOT_CMD_INFO, retries=0)
+            break
+        except LinkError:
+            time.sleep(0.2)
+    if info is None or len(info) < 5:
+        raise LinkError("bootloader did not respond")
+    print(f"Bootloader v{info[1]}.{info[2]}.{info[3]}, max chunk={info[4]}")
+    max_chunk = min(OTA_CHUNK, info[4]) if info[4] else OTA_CHUNK
+    max_chunk -= max_chunk % 4
+    if max_chunk < 4:
+        max_chunk = 4
+
+    print(f"Erasing application flash ({len(image)} bytes, crc32=0x{crc:08X})...")
+    link.request_status(BOOT_CMD_BEGIN, struct.pack("<II", len(image), crc), retries=0)
+
+    sent = 0
+    next_report = 0
+    while sent < len(image):
+        chunk = bytes(image[sent:sent + max_chunk])
+        link.request_status(BOOT_CMD_DATA, struct.pack("<I", sent) + chunk, retries=1)
+        sent += len(chunk)
+        if sent >= next_report or sent == len(image):
+            print(f"  {sent}/{len(image)} bytes ({sent * 100 // len(image)}%)")
+            next_report = sent + max(4096, max_chunk * 64)
+
+    print("Verifying CRC32...")
+    link.request_status(BOOT_CMD_END, retries=0)
+    print("Jumping to application...")
+    link.request_status(BOOT_CMD_EXIT, retries=1)
+    print("OTA complete")
 
 
 def cmd_diag(link, args):
@@ -520,7 +638,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("diag").set_defaults(func=cmd_diag)
     sub.add_parser("events").set_defaults(func=cmd_events)
     sub.add_parser("clear-events").set_defaults(func=cmd_clear_events)
-    sub.add_parser("traj-start").set_defaults(func=cmd_traj_start)
+    sub.add_parser("fault").set_defaults(func=cmd_fault)
+    sub.add_parser("perf").set_defaults(func=cmd_perf)
+    p = sub.add_parser("traj-start")
+    p.add_argument("--loops", type=int, default=1)
+    p.set_defaults(func=cmd_traj_start)
     sub.add_parser("traj-clear").set_defaults(func=cmd_traj_clear)
     sub.add_parser("get-watchdog").set_defaults(func=cmd_get_watchdog)
     sub.add_parser("get-load-limit").set_defaults(func=cmd_get_load_limit)
@@ -620,6 +742,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("enable", type=int, choices=(0, 1))
     p.set_defaults(func=cmd_stepper_restore)
 
+    p = sub.add_parser("ota")
+    p.add_argument("firmware", help="raw .bin application image (linked at 0x08008000)")
+    p.set_defaults(func=cmd_ota)
+
+    p = sub.add_parser("scene-set")
+    p.add_argument("slot", type=int, choices=range(0, 4))
+    p.add_argument("angles", type=int, nargs=4, metavar="ANGLE")
+    p.add_argument("stepper_deg", type=float)
+    p.set_defaults(func=cmd_scene_set)
+
+    p = sub.add_parser("scene-get")
+    p.add_argument("slot", type=int, choices=range(0, 4))
+    p.set_defaults(func=cmd_scene_get)
+
+    p = sub.add_parser("scene-apply")
+    p.add_argument("slot", type=int, choices=range(0, 4))
+    p.set_defaults(func=cmd_scene_apply)
+
     return parser
 
 
@@ -632,7 +772,7 @@ def main(argv=None) -> int:
         return 1
     try:
         args.func(link, args)
-    except LinkError as exc:
+    except (LinkError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:

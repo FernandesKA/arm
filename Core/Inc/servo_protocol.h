@@ -110,6 +110,24 @@ extern "C" {
  * 0x07 calibration saved, 0x08 config saved, 0x09 stepper zero, 0x0A stop.
  * GET_STATUS flag 0x80 means the UART TX ring overflowed (dropped bytes).
  *
+ *    0x29 OTA_ENTER        payload []                                -> 0xA9 [status]
+ *    0x2A SCENE_SET        payload [slot 0..3, ch1..4, step_mdeg i32] -> 0xAA [status]
+ *    0x2B SCENE_GET        payload [slot]                            -> 0xAB [status, slot,
+ *                                                                           ch1..4,
+ *                                                                           step_mdeg i32]
+ *    0x2C SCENE_APPLY      payload [slot]                            -> 0xAC [status]
+ *    0x2D GET_FAULT        payload []                                -> 0xAD [status, valid,
+ *                                                                           pc u32, cfsr u32, bfar u32]
+ *    0x2E GET_PERF         payload []                                -> 0xAE [status,
+ *                                                                           stack_used u16,
+ *                                                                           cpu_load_permille u16,
+ *                                                                           uptime_s u32]
+ * OTA_ENTER sets the RTC backup-register magic and resets into the bootloader
+ * (bootloader lives at 0x08000000, application at 0x08008000).
+ * TRAJ_START accepts empty payload (1 loop) or [loops 1..255].
+ * SCENE_* store/apply 4 named scenes (servo logical angles + stepper target);
+ * scenes are persisted by SAVE_CONFIG.
+ *
  * GET_DIAG reset_cause bits: 0x01 IWDG, 0x02 WWDG, 0x04 software,
  * 0x08 power-on, 0x10 pin reset, 0x20 brown-out. Counters saturate at 65535.
  *
@@ -177,7 +195,7 @@ extern "C" {
 #define PROTO_RESPONSE_FLAG     0x80U
 #define PROTOCOL_VERSION        2U
 #define FW_VERSION_MAJOR        0U
-#define FW_VERSION_MINOR        9U
+#define FW_VERSION_MINOR        11U
 #define FW_VERSION_PATCH        0U
 
 #define PROTO_CMD_SET_TARGET        0x01U
@@ -220,6 +238,12 @@ extern "C" {
 #define PROTO_CMD_GET_EVENT_COUNT   0x26U
 #define PROTO_CMD_GET_EVENT         0x27U
 #define PROTO_CMD_CLEAR_EVENTS      0x28U
+#define PROTO_CMD_OTA_ENTER         0x29U
+#define PROTO_CMD_SCENE_SET         0x2AU
+#define PROTO_CMD_SCENE_GET         0x2BU
+#define PROTO_CMD_SCENE_APPLY       0x2CU
+#define PROTO_CMD_GET_FAULT         0x2DU
+#define PROTO_CMD_GET_PERF          0x2EU
 
 #define PROTO_STATUS_OK                 0x00U
 #define PROTO_STATUS_INVALID_CMD        0x01U
@@ -237,6 +261,7 @@ extern "C" {
 
 void Protocol_Init(void);
 void Protocol_Task(void);
+uint8_t Protocol_ConsumeResetRequest(void);
 
 #ifdef __cplusplus
 }

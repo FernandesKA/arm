@@ -319,6 +319,12 @@ uint8_t Uart_HasTxOverflow(void)
   return uart_tx_overflow_flag;
 }
 
+uint8_t Uart_IsTxIdle(void)
+{
+  return ((uart_tx_tail == uart_tx_head) && (uart_tx_busy == 0U) &&
+          ((USART1->SR & USART_SR_TC) != 0U)) ? 1U : 0U;
+}
+
 static void Uart_PushRxByte(uint8_t byte)
 {
   uint16_t next = (uint16_t)((uart_rx_head + 1U) & UART_RX_RING_MASK);

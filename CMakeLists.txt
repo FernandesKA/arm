@@ -70,3 +70,27 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 
     # Add user defined libraries
 )
+target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+    -T "${CMAKE_SOURCE_DIR}/STM32F411XX_FLASH.ld"
+)
+set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES
+    LINK_DEPENDS "${CMAKE_SOURCE_DIR}/STM32F411XX_FLASH.ld"
+)
+
+# Standalone UART bootloader (sectors 0-1, app starts at 0x08008000)
+add_executable(bootloader
+    Bootloader/Src/main.c
+    Bootloader/Src/system_boot.c
+    startup_stm32f411xe.s
+)
+target_include_directories(bootloader PRIVATE
+    Drivers/CMSIS/Include
+    Drivers/CMSIS/Device/ST/STM32F4xx/Include
+)
+target_compile_definitions(bootloader PRIVATE STM32F411xE)
+target_link_options(bootloader PRIVATE
+    -T "${CMAKE_SOURCE_DIR}/Bootloader/STM32F411XX_BOOT.ld"
+)
+set_target_properties(bootloader PROPERTIES
+    LINK_DEPENDS "${CMAKE_SOURCE_DIR}/Bootloader/STM32F411XX_BOOT.ld"
+)

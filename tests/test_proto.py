@@ -6,6 +6,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import servo_cli  # noqa: E402
+import servo_sim  # noqa: E402
 
 
 class ProtocolFrameTests(unittest.TestCase):
@@ -77,6 +78,43 @@ class ProtocolFrameTests(unittest.TestCase):
         self.assertEqual(len(frame), 23)
         with self.assertRaises(ValueError):
             servo_cli.build_frame(servo_cli.CMD_GET_DIAG, b"\x00" * 17, seq=0)
+
+
+class SimulatorTests(unittest.TestCase):
+    def _parse_response(self, raw):
+        frames = servo_cli.extract_frames(bytearray(raw))
+        self.assertEqual(len(frames), 1)
+        return frames[0]
+
+    def test_ping_and_status(self):
+        dev = servo_sim.SimDevice()
+        dev.selftest_until = 0.0
+        cmd, payload, seq = self._parse_response(dev.handle(servo_cli.CMD_PING, b"", 5))
+        self.assertEqual((cmd, payload, seq), (0x83, b"\x00", 5))
+        cmd, payload, seq = self._parse_response(dev.handle(servo_cli.CMD_GET_STATUS, b"", 6))
+        self.assertEqual(cmd, 0x84)
+        self.assertEqual(len(payload), 10)
+        self.assertEqual(payload[0], 0)
+
+    def test_target_and_stepper(self):
+        dev = servo_sim.SimDevice()
+        dev.selftest_until = 0.0
+        cmd, payload, _ = self._parse_response(dev.handle(servo_cli.CMD_SET_TARGET, bytes([1, 45]), 1))
+        self.assertEqual((cmd, payload), (0x81, b"\x00"))
+        self.assertNotEqual(dev.target[0], 90)
+        cmd, payload, _ = self._parse_response(
+            dev.handle(servo_cli.CMD_STEPPER_TARGET_DEG, (90000).to_bytes(4, "little"), 2)
+        )
+        self.assertEqual(payload, b"\x00")
+        self.assertEqual(dev.step_target, 1024)
+        cmd, payload, _ = self._parse_response(dev.handle(servo_cli.CMD_STEPPER_GET_ANGLE, b"", 3))
+        self.assertEqual(cmd, 0xA0)
+        self.assertEqual(len(payload), 11)
+        pos_mdeg = int.from_bytes(payload[1:5], "little", signed=True)
+        target_mdeg = int.from_bytes(payload[5:9], "little", signed=True)
+        self.assertEqual(target_mdeg, 90000)
+        self.assertGreaterEqual(pos_mdeg, 0)
+        self.assertLess(pos_mdeg, 1000)
 
 
 if __name__ == "__main__":
