@@ -98,6 +98,17 @@ extern "C" {
  *                                                                           min_mdeg i32,
  *                                                                           max_mdeg i32,
  *                                                                           restore 0/1]
+ *   0x26 GET_EVENT_COUNT  payload []                                -> 0xA6 [status, count u16]
+ *   0x27 GET_EVENT        payload [index u16 LE]                    -> 0xA7 [status,
+ *                                                                           index u16 LE,
+ *                                                                           tick u32 LE,
+ *                                                                           type, arg0, arg1]
+ *   0x28 CLEAR_EVENTS     payload []                                -> 0xA8 [status]
+ *
+ * Event types: 0x01 boot (arg0=reset cause), 0x02 self-test done,
+ * 0x03 link timeout, 0x04 watchdog trip, 0x05 e-stop, 0x06 clear e-stop,
+ * 0x07 calibration saved, 0x08 config saved, 0x09 stepper zero, 0x0A stop.
+ * GET_STATUS flag 0x80 means the UART TX ring overflowed (dropped bytes).
  *
  * GET_DIAG reset_cause bits: 0x01 IWDG, 0x02 WWDG, 0x04 software,
  * 0x08 power-on, 0x10 pin reset, 0x20 brown-out. Counters saturate at 65535.
@@ -166,7 +177,7 @@ extern "C" {
 #define PROTO_RESPONSE_FLAG     0x80U
 #define PROTOCOL_VERSION        2U
 #define FW_VERSION_MAJOR        0U
-#define FW_VERSION_MINOR        8U
+#define FW_VERSION_MINOR        9U
 #define FW_VERSION_PATCH        0U
 
 #define PROTO_CMD_SET_TARGET        0x01U
@@ -206,6 +217,9 @@ extern "C" {
 #define PROTO_CMD_STEPPER_SET_STEPS_PER_REV 0x23U
 #define PROTO_CMD_STEPPER_SET_RESTORE 0x24U
 #define PROTO_CMD_STEPPER_GET_CONFIG 0x25U
+#define PROTO_CMD_GET_EVENT_COUNT   0x26U
+#define PROTO_CMD_GET_EVENT         0x27U
+#define PROTO_CMD_CLEAR_EVENTS      0x28U
 
 #define PROTO_STATUS_OK                 0x00U
 #define PROTO_STATUS_INVALID_CMD        0x01U

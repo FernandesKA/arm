@@ -67,6 +67,10 @@ class ProtocolFrameTests(unittest.TestCase):
         self.assertEqual(args.enable, 1)
         args = parser.parse_args(["stepper-config"])
         self.assertIs(args.func, servo_cli.cmd_stepper_config)
+        args = parser.parse_args(["events"])
+        self.assertIs(args.func, servo_cli.cmd_events)
+        args = parser.parse_args(["clear-events"])
+        self.assertIs(args.func, servo_cli.cmd_clear_events)
 
     def test_build_frame_max_payload_and_overflow(self):
         frame = servo_cli.build_frame(servo_cli.CMD_GET_DIAG, b"\x00" * 16, seq=0)

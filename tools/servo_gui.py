@@ -9,13 +9,14 @@ Frame format (protocol v2):
 CRC16-CCITT-FALSE over CMD + LEN + SEQ + PAYLOAD.
 """
 
+import json
 import queue
 import struct
 import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 try:
@@ -67,6 +68,22 @@ CMD_STEPPER_SET_LIMITS = 0x22
 CMD_STEPPER_SET_STEPS_PER_REV = 0x23
 CMD_STEPPER_SET_RESTORE = 0x24
 CMD_STEPPER_GET_CONFIG = 0x25
+CMD_GET_EVENT_COUNT = 0x26
+CMD_GET_EVENT = 0x27
+CMD_CLEAR_EVENTS = 0x28
+
+EVENT_TYPE_TEXT = {
+    0x01: "boot",
+    0x02: "selftest-done",
+    0x03: "link-timeout",
+    0x04: "watchdog-trip",
+    0x05: "estop",
+    0x06: "clear-estop",
+    0x07: "calibration-saved",
+    0x08: "config-saved",
+    0x09: "stepper-zero",
+    0x0A: "stop",
+}
 
 RESET_CAUSE_TEXT = [
     (0x01, "IWDG"),
@@ -101,6 +118,7 @@ STATUS_FLAG_TEXT = [
     (0x10, "default-calibration"),
     (0x20, "calibration-mode"),
     (0x40, "watchdog-timeout"),
+    (0x80, "tx-overflow"),
 ]
 
 SERVO_COUNT = 4
@@ -142,7 +160,7 @@ class ServoGui:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("STM32 Servo Control")
-        self.root.geometry("1080x820")
+        self.root.geometry("1080x880")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.ser = None
@@ -157,6 +175,14 @@ class ServoGui:
         self.last_current = [90] * SERVO_COUNT
         self.pending_capture = None
         self.traj_points_queued = 0
+        self.traj_points = []
+        self.telemetry_history = []
+        self.events_collect_active = False
+        self.events_total = 0
+        self.events_next_index = 0
+        self.stepper_min_mdeg = -360000000
+        self.stepper_max_mdeg = 360000000
+        self.diag_label_var = tk.StringVar(value="Diag: not requested")
 
         self.port_var = tk.StringVar()
         self.connect_button_text = tk.StringVar(value="Connect")
@@ -177,6 +203,9 @@ class ServoGui:
         self.traj_duration_var = tk.StringVar(value="1000")
         self.traj_count_var = tk.StringVar(value="Queued points: 0")
         self.telemetry_var = tk.StringVar(value="0")
+        self.watchdog_cmd_var = tk.StringVar(value="3000")
+        self.watchdog_wd_var = tk.StringVar(value="10000")
+        self.load_limit_var = tk.StringVar(value="1")
         self.stepper_target_var = tk.StringVar(value="0")
         self.stepper_deg_var = tk.StringVar(value="90")
         self.stepper_speed_var = tk.StringVar(value="3")
@@ -251,6 +280,8 @@ class ServoGui:
         ttk.Button(actions, text="Clear E-STOP", command=self.send_clear_estop).pack(side=tk.LEFT, padx=2)
         ttk.Button(actions, text="Status", command=self.get_status).pack(side=tk.LEFT, padx=2)
         ttk.Button(actions, text="Diag", command=self.get_diag).pack(side=tk.LEFT, padx=2)
+        ttk.Button(actions, text="Events", command=self.get_events).pack(side=tk.LEFT, padx=2)
+        ttk.Button(actions, text="Settings…", command=self.open_settings).pack(side=tk.LEFT, padx=2)
         ttk.Button(actions, text="Clear log", command=self.clear_log).pack(side=tk.RIGHT, padx=2)
 
         advanced = ttk.LabelFrame(self.root, text="Speed, telemetry & calibration", padding=6)
@@ -313,6 +344,8 @@ class ServoGui:
         ttk.Button(traj_frame, text="Append current targets", command=self.traj_append_point).pack(side=tk.LEFT, padx=2)
         ttk.Button(traj_frame, text="Play trajectory", command=self.traj_start).pack(side=tk.LEFT, padx=2)
         ttk.Button(traj_frame, text="Clear trajectory", command=self.traj_clear).pack(side=tk.LEFT, padx=2)
+        ttk.Button(traj_frame, text="Save JSON…", command=self.traj_save_json).pack(side=tk.LEFT, padx=2)
+        ttk.Button(traj_frame, text="Load JSON…", command=self.traj_load_json).pack(side=tk.LEFT, padx=2)
         ttk.Label(traj_frame, textvariable=self.traj_count_var).pack(side=tk.LEFT, padx=(12, 2))
 
         stepper_frame = ttk.LabelFrame(self.root, text="Stepper (ULN2003AN, PA0..PA3)", padding=6)
@@ -357,11 +390,20 @@ class ServoGui:
         ttk.Button(stepper_row3, text="Get config", command=self.stepper_get_config).pack(side=tk.LEFT, padx=2)
 
         ttk.Label(stepper_frame, textvariable=self.stepper_status_var).pack(fill=tk.X, pady=(2, 0))
+        self.stepper_scale = tk.Canvas(stepper_frame, height=30, bg="#1e1e1e", highlightthickness=0)
+        self.stepper_scale.pack(fill=tk.X, pady=(2, 0))
+        self.stepper_scale.bind("<Configure>", lambda _event: self._draw_stepper_scale())
+
+        graph_frame = ttk.LabelFrame(self.root, text="Telemetry graph (servo current solid / target dashed)", padding=4)
+        graph_frame.pack(fill=tk.X, padx=8, pady=4)
+        self.telemetry_canvas = tk.Canvas(graph_frame, height=125, bg="#141414", highlightthickness=0)
+        self.telemetry_canvas.pack(fill=tk.X, expand=True)
+        self.telemetry_canvas.bind("<Configure>", lambda _event: self._draw_telemetry())
 
         log_frame = ttk.LabelFrame(self.root, text="Log", padding=6)
         log_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
 
-        self.log_text = ScrolledText(log_frame, height=14, state=tk.DISABLED, font=("monospace", 9))
+        self.log_text = ScrolledText(log_frame, height=8, state=tk.DISABLED, font=("monospace", 9))
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
         self.log("Ready. Select a serial port and connect.")
@@ -826,6 +868,212 @@ class ServoGui:
             self.telemetry_interval_ms = interval
             self.log(f"Telemetry interval: {interval} ms")
 
+    def _draw_stepper_scale(self) -> None:
+        canvas = getattr(self, "stepper_scale", None)
+        if canvas is None:
+            return
+        canvas.delete("all")
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 40 or height < 10:
+            return
+        left = 12
+        right = width - 12
+        min_mdeg = self.stepper_min_mdeg
+        max_mdeg = self.stepper_max_mdeg
+        if max_mdeg <= min_mdeg:
+            max_mdeg = min_mdeg + 1000
+        span = max_mdeg - min_mdeg
+
+        def to_x(mdeg: float) -> float:
+            return left + (mdeg - min_mdeg) * (right - left) / span
+
+        y = height // 2
+        canvas.create_line(left, y, right, y, fill="#888888", width=2)
+        for label_mdeg in (min_mdeg, 0, max_mdeg):
+            if min_mdeg <= label_mdeg <= max_mdeg:
+                x = to_x(label_mdeg)
+                canvas.create_line(x, y - 5, x, y + 5, fill="#bbbbbb")
+                canvas.create_text(
+                    x, height - 4, anchor="s", fill="#cccccc",
+                    text=f"{label_mdeg / 1000.0:g}°", font=("TkDefaultFont", 7),
+                )
+        if self.stepper_target_mdeg is not None:
+            x = to_x(max(min_mdeg, min(max_mdeg, self.stepper_target_mdeg)))
+            canvas.create_polygon(x - 5, y - 12, x + 5, y - 12, x, y - 2,
+                                  fill="#ffaa33", outline="")
+        if self.stepper_pos_mdeg is not None:
+            x = to_x(max(min_mdeg, min(max_mdeg, self.stepper_pos_mdeg)))
+            canvas.create_line(x, y - 9, x, y + 9, fill="#33ff99", width=3)
+
+    def _stepper_go_preset(self, degrees: float) -> None:
+        mdeg = int(round(degrees * 1000.0))
+        if self._send_frame(CMD_STEPPER_TARGET_DEG, struct.pack("<i", mdeg)):
+            self.log(f"Stepper preset -> {degrees:g}°")
+
+    def open_settings(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("Settings")
+        win.transient(self.root)
+
+        wd_frame = ttk.LabelFrame(win, text="Timeouts & load", padding=8)
+        wd_frame.pack(fill=tk.X, padx=8, pady=6)
+        ttk.Label(wd_frame, text="Command timeout ms:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(wd_frame, textvariable=self.watchdog_cmd_var, width=8).grid(row=0, column=1, padx=4)
+        ttk.Label(wd_frame, text="Hard watchdog ms:").grid(row=0, column=2, sticky="w", padx=(10, 0))
+        ttk.Entry(wd_frame, textvariable=self.watchdog_wd_var, width=8).grid(row=0, column=3, padx=4)
+        ttk.Button(wd_frame, text="Set timeouts", command=self.send_watchdog).grid(row=0, column=4, padx=2)
+        ttk.Button(wd_frame, text="Get", command=self.get_watchdog).grid(row=0, column=5, padx=2)
+
+        ttk.Label(wd_frame, text="Max active channels:").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Spinbox(
+            wd_frame, from_=1, to=SERVO_COUNT, width=6, textvariable=self.load_limit_var
+        ).grid(row=1, column=1, padx=4, pady=(6, 0))
+        ttk.Button(wd_frame, text="Set limit", command=self.send_load_limit).grid(row=1, column=2, padx=2, pady=(6, 0))
+        ttk.Button(wd_frame, text="Get", command=self.get_load_limit).grid(row=1, column=3, padx=2, pady=(6, 0))
+
+        preset_frame = ttk.LabelFrame(win, text="Stepper position presets", padding=8)
+        preset_frame.pack(fill=tk.X, padx=8, pady=6)
+        for deg in (-180, -90, 0, 90, 180):
+            ttk.Button(
+                preset_frame, text=f"{deg:+d}°" if deg else "0°",
+                command=lambda d=deg: self._stepper_go_preset(d),
+            ).pack(side=tk.LEFT, padx=3)
+
+        diag_frame = ttk.LabelFrame(win, text="Diagnostics & events", padding=8)
+        diag_frame.pack(fill=tk.X, padx=8, pady=6)
+        ttk.Button(diag_frame, text="Get diagnostics", command=self.get_diag).pack(side=tk.LEFT, padx=2)
+        ttk.Button(diag_frame, text="Dump events to log", command=self.get_events).pack(side=tk.LEFT, padx=2)
+        ttk.Button(diag_frame, text="Clear events", command=self.clear_events).pack(side=tk.LEFT, padx=2)
+        ttk.Label(win, textvariable=self.diag_label_var, wraplength=460, justify=tk.LEFT).pack(
+            fill=tk.X, padx=10, pady=(4, 8)
+        )
+
+    def send_watchdog(self) -> None:
+        try:
+            command_timeout = int(self.watchdog_cmd_var.get())
+            watchdog_timeout = int(self.watchdog_wd_var.get())
+        except ValueError:
+            messagebox.showwarning("Timeouts", "Timeouts must be integers in ms")
+            return
+        if self._send_frame(CMD_SET_WATCHDOG, struct.pack("<HH", command_timeout, watchdog_timeout)):
+            self.log(f"Set timeouts: command={command_timeout} ms, watchdog={watchdog_timeout} ms")
+
+    def get_watchdog(self) -> None:
+        if self._send_frame(CMD_GET_WATCHDOG, b""):
+            self.log("Get timeouts")
+
+    def send_load_limit(self) -> None:
+        try:
+            channels = int(self.load_limit_var.get())
+        except ValueError:
+            messagebox.showwarning("Load limit", "Max active channels must be 1..4")
+            return
+        if not 1 <= channels <= SERVO_COUNT:
+            messagebox.showwarning("Load limit", "Max active channels must be 1..4")
+            return
+        if self._send_frame(CMD_SET_LOAD_LIMIT, bytes([channels])):
+            self.log(f"Set max active channels: {channels}")
+
+    def get_load_limit(self) -> None:
+        if self._send_frame(CMD_GET_LOAD_LIMIT, b""):
+            self.log("Get load limit")
+
+    def get_events(self) -> None:
+        self.events_collect_active = True
+        if self._send_frame(CMD_GET_EVENT_COUNT, b""):
+            self.log("Get event count")
+
+    def clear_events(self) -> None:
+        if self._send_frame(CMD_CLEAR_EVENTS, b""):
+            self.log("Clear events")
+
+    def _request_next_event(self) -> None:
+        if not self.events_collect_active:
+            return
+        if self.events_next_index >= self.events_total:
+            self.events_collect_active = False
+            return
+        index = self.events_next_index
+        self.root.after(20, lambda i=index: self._send_frame(CMD_GET_EVENT, struct.pack("<H", i)))
+
+    def _record_telemetry(self, current, targets, flags) -> None:
+        self.telemetry_history.append((time.monotonic(), list(current), list(targets), flags))
+        if len(self.telemetry_history) > 600:
+            del self.telemetry_history[:300]
+        self._draw_telemetry()
+
+    def _draw_telemetry(self) -> None:
+        canvas = getattr(self, "telemetry_canvas", None)
+        if canvas is None:
+            return
+        canvas.delete("all")
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 80 or height < 40:
+            return
+        left, right, top, bottom = 32, 8, 6, 16
+        plot_w = width - left - right
+        plot_h = height - top - bottom
+        if plot_h < 10:
+            return
+
+        def y_for(angle: float) -> float:
+            angle = max(0.0, min(180.0, float(angle)))
+            return top + (1.0 - angle / 180.0) * plot_h
+
+        for angle in (0, 45, 90, 135, 180):
+            y = y_for(angle)
+            canvas.create_line(left, y, width - right, y, fill="#2e2e2e")
+            canvas.create_text(left - 3, y, anchor="e", fill="#999999", text=str(angle), font=("TkDefaultFont", 7))
+
+        if len(self.telemetry_history) < 1:
+            canvas.create_text(width / 2, height / 2, fill="#aaaaaa", text="no telemetry yet")
+            return
+
+        now = self.telemetry_history[-1][0]
+        window_s = 30.0
+        t0 = now - window_s
+        colors = ("#ff5c5c", "#4cd964", "#5aa9ff", "#ffd84c")
+
+        def x_for(ts: float) -> float:
+            ts = max(t0, min(now, ts))
+            return left + (ts - t0) / window_s * plot_w
+
+        points = [entry for entry in self.telemetry_history if entry[0] >= t0 - 1.0]
+        for ch in range(SERVO_COUNT):
+            color = colors[ch % len(colors)]
+            if len(points) >= 2:
+                coords = []
+                for ts, current, _targets, _flags in points:
+                    coords.extend((x_for(ts), y_for(current[ch])))
+                canvas.create_line(*coords, fill=color, width=2)
+                tcoords = []
+                for ts, _current, targets, _flags in points:
+                    tcoords.extend((x_for(ts), y_for(targets[ch])))
+                canvas.create_line(*tcoords, fill=color, width=1, dash=(3, 3))
+            else:
+                ts, current, _targets, _flags = points[0]
+                canvas.create_oval(
+                    x_for(ts) - 2, y_for(current[ch]) - 2,
+                    x_for(ts) + 2, y_for(current[ch]) + 2,
+                    fill=color, outline=""
+                )
+
+        latest_flags = points[-1][3]
+        canvas.create_text(
+            width - right - 2, top + 2, anchor="ne", fill="#dddddd",
+            text=f"flags=0x{latest_flags:02X} ({flags_name(latest_flags)})",
+            font=("TkDefaultFont", 7),
+        )
+        legend = " ".join(f"CH{i + 1}" for i in range(SERVO_COUNT))
+        canvas.create_text(left + 2, top + 2, anchor="nw", fill="#bbbbbb",
+                           text=legend, font=("TkDefaultFont", 7))
+
+    def _update_traj_count_label(self) -> None:
+        self.traj_points_queued = len(self.traj_points)
+        self.traj_count_var.set(f"Queued points: {self.traj_points_queued}")
+
     def traj_append_point(self) -> None:
         try:
             duration = int(self.traj_duration_var.get())
@@ -841,6 +1089,8 @@ class ServoGui:
             angles[0], angles[1], angles[2], angles[3],
         ])
         if self._send_frame(CMD_TRAJ_POINT, payload):
+            self.traj_points.append({"duration_ms": duration, "angles": angles})
+            self._update_traj_count_label()
             self.log(f"Trajectory point: {duration} ms, {angles}")
 
     def traj_start(self) -> None:
@@ -849,7 +1099,74 @@ class ServoGui:
 
     def traj_clear(self) -> None:
         if self._send_frame(CMD_TRAJ_CLEAR, b""):
+            self.traj_points.clear()
+            self._update_traj_count_label()
             self.log("Clear trajectory")
+
+    def traj_save_json(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Save trajectory",
+            defaultextension=".json", filetypes=[("JSON", "*.json"), ("All files", "*")],
+        )
+        if not path:
+            return
+        data = {"format": 1, "points": self.traj_points}
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2)
+        except OSError as exc:
+            messagebox.showerror("Save trajectory", str(exc))
+            return
+        self.log(f"Saved {len(self.traj_points)} trajectory point(s) to {path}")
+
+    def traj_load_json(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Load trajectory",
+            filetypes=[("JSON", "*.json"), ("All files", "*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Load trajectory", str(exc))
+            return
+        raw_points = data.get("points", data) if isinstance(data, dict) else data
+        points = []
+        try:
+            for item in raw_points:
+                duration = int(item["duration_ms"])
+                angles = [int(a) for a in item["angles"]]
+                if not 0 <= duration <= 65535 or len(angles) != SERVO_COUNT:
+                    raise ValueError("bad point")
+                if any(a < 0 or a > 180 for a in angles):
+                    raise ValueError("bad angle")
+                points.append({"duration_ms": duration, "angles": angles})
+        except (KeyError, TypeError, ValueError) as exc:
+            messagebox.showerror("Load trajectory", f"Invalid trajectory file: {exc}")
+            return
+        if len(points) > 16:
+            messagebox.showerror("Load trajectory", "Too many points (firmware queue max 16)")
+            return
+        self.traj_points = points
+        self._update_traj_count_label()
+        self._send_frame(CMD_TRAJ_CLEAR, b"")
+
+        def send_point(index: int = 0) -> None:
+            if index >= len(points):
+                return
+            point = points[index]
+            angles = point["angles"]
+            payload = bytes([
+                point["duration_ms"] & 0xFF, (point["duration_ms"] >> 8) & 0xFF,
+                angles[0], angles[1], angles[2], angles[3],
+            ])
+            self._send_frame(CMD_TRAJ_POINT, payload)
+            self.root.after(40, lambda i=index + 1: send_point(i))
+
+        self.root.after(40, send_point)
+        self.log(f"Loaded {len(points)} trajectory point(s) from {path}")
 
     def _poll_rx_queue(self) -> None:
         try:
@@ -919,6 +1236,7 @@ class ServoGui:
                     current = list(payload[2:6])
                     targets = list(payload[6:10])
                     self.last_current = current
+                    self._record_telemetry(current, targets, flags)
                     self.cal_mode_var.set(bool(flags & 0x20))
                     self._update_mode_label()
                     for ch, angle in enumerate(targets, start=1):
@@ -973,6 +1291,7 @@ class ServoGui:
             RESPONSE_FLAG | CMD_STEPPER_SET_LIMITS,
             RESPONSE_FLAG | CMD_STEPPER_SET_STEPS_PER_REV,
             RESPONSE_FLAG | CMD_STEPPER_SET_RESTORE,
+            RESPONSE_FLAG | CMD_CLEAR_EVENTS,
         ):
             names = {
                 RESPONSE_FLAG | CMD_STOP: "STOP",
@@ -996,6 +1315,7 @@ class ServoGui:
                 RESPONSE_FLAG | CMD_STEPPER_SET_LIMITS: "STEPPER_SET_LIMITS",
                 RESPONSE_FLAG | CMD_STEPPER_SET_STEPS_PER_REV: "STEPPER_SET_STEPS_PER_REV",
                 RESPONSE_FLAG | CMD_STEPPER_SET_RESTORE: "STEPPER_SET_RESTORE",
+                RESPONSE_FLAG | CMD_CLEAR_EVENTS: "CLEAR_EVENTS",
             }
             if len(payload) >= 1:
                 self.log(f"{names[cmd]} response: {status_name(payload[0])}")
@@ -1027,11 +1347,7 @@ class ServoGui:
                 self.log("Malformed GET_CALIBRATION response")
         elif cmd == (RESPONSE_FLAG | CMD_TRAJ_POINT):
             if len(payload) >= 1:
-                status = payload[0]
-                if status == 0:
-                    self.traj_points_queued += 1
-                    self.traj_count_var.set(f"Queued points: {self.traj_points_queued}")
-                self.log(f"TRAJ_POINT response: {status_name(status)}")
+                self.log(f"TRAJ_POINT response: {status_name(payload[0])}")
             else:
                 self.log("Malformed TRAJ_POINT response")
         elif cmd == (RESPONSE_FLAG | CMD_TRAJ_START):
@@ -1043,8 +1359,7 @@ class ServoGui:
             if len(payload) >= 1:
                 status = payload[0]
                 if status == 0:
-                    self.traj_points_queued = 0
-                    self.traj_count_var.set("Queued points: 0")
+                    self._update_traj_count_label()
                 self.log(f"TRAJ_CLEAR response: {status_name(status)}")
             else:
                 self.log("Malformed TRAJ_CLEAR response")
@@ -1052,6 +1367,8 @@ class ServoGui:
             if len(payload) >= 5 and payload[0] == 0:
                 command_timeout = payload[1] | (payload[2] << 8)
                 watchdog_timeout = payload[3] | (payload[4] << 8)
+                self.watchdog_cmd_var.set(str(command_timeout))
+                self.watchdog_wd_var.set(str(watchdog_timeout))
                 self.log(
                     f"Timeouts: command={command_timeout} ms, "
                     f"watchdog={watchdog_timeout} ms"
@@ -1062,6 +1379,7 @@ class ServoGui:
                 self.log("Malformed GET_WATCHDOG response")
         elif cmd == (RESPONSE_FLAG | CMD_GET_LOAD_LIMIT):
             if len(payload) >= 2 and payload[0] == 0:
+                self.load_limit_var.set(str(payload[1]))
                 self.log(f"Max active channels = {payload[1]}")
             elif len(payload) >= 1:
                 self.log(f"Get load limit response: {status_name(payload[0])}")
@@ -1074,6 +1392,7 @@ class ServoGui:
                 self.stepper_pos_steps, self.stepper_target_steps = struct.unpack_from("<ii", payload, 3)
                 self.stepper_period = struct.unpack_from("<H", payload, 11)[0]
                 self._refresh_stepper_label()
+                self._draw_stepper_scale()
                 self.log(
                     f"Stepper steps: pos={self.stepper_pos_steps}, "
                     f"target={self.stepper_target_steps}, busy={self.stepper_busy}, "
@@ -1088,6 +1407,7 @@ class ServoGui:
                 self.stepper_pos_mdeg, self.stepper_target_mdeg = struct.unpack_from("<ii", payload, 1)
                 steps_per_rev = struct.unpack_from("<H", payload, 9)[0]
                 self._refresh_stepper_label()
+                self._draw_stepper_scale()
                 self.log(
                     f"Stepper angle: pos={self.stepper_pos_mdeg / 1000.0:.2f}°, "
                     f"target={self.stepper_target_mdeg / 1000.0:.2f}°, "
@@ -1102,10 +1422,13 @@ class ServoGui:
                 steps_per_rev = struct.unpack_from("<H", payload, 1)[0]
                 min_mdeg, max_mdeg = struct.unpack_from("<ii", payload, 3)
                 restore = payload[11]
+                self.stepper_min_mdeg = min_mdeg
+                self.stepper_max_mdeg = max_mdeg
                 self.stepper_min_deg_var.set(f"{min_mdeg / 1000.0:g}")
                 self.stepper_max_deg_var.set(f"{max_mdeg / 1000.0:g}")
                 self.stepper_steps_per_rev_var.set(str(steps_per_rev))
                 self.stepper_restore_var.set(bool(restore))
+                self._draw_stepper_scale()
                 self.log(
                     f"Stepper config: steps_per_rev={steps_per_rev}, "
                     f"limits={min_mdeg / 1000.0:.3f}..{max_mdeg / 1000.0:.3f}°, "
@@ -1122,17 +1445,53 @@ class ServoGui:
                 crc_errors, rx_overflow, tx_dropped, link_timeouts, watchdog_trips, estops = (
                     struct.unpack_from("<HHHHHH", payload, 2)
                 )
-                self.log(
+                diag_text = (
                     f"Diag: reset={', '.join(reset_names) if reset_names else 'none'} "
                     f"(0x{reset_cause:02X}), crc_errors={crc_errors}, "
                     f"rx_overflow={rx_overflow}, tx_dropped={tx_dropped}, "
                     f"link_timeouts={link_timeouts}, watchdog_trips={watchdog_trips}, "
                     f"estops={estops}"
                 )
+                self.diag_label_var.set(diag_text)
+                self.log(diag_text)
             elif len(payload) >= 1:
                 self.log(f"Get diag response: {status_name(payload[0])}")
             else:
                 self.log("Malformed GET_DIAG response")
+        elif cmd == (RESPONSE_FLAG | CMD_GET_EVENT_COUNT):
+            if len(payload) >= 3 and payload[0] == 0:
+                count = struct.unpack_from("<H", payload, 1)[0]
+                self.log(f"Event log: {count} event(s) stored")
+                if self.events_collect_active:
+                    self.events_total = count
+                    self.events_next_index = 0
+                    if count == 0:
+                        self.events_collect_active = False
+                    else:
+                        self._request_next_event()
+            elif len(payload) >= 1:
+                self.log(f"Get event count response: {status_name(payload[0])}")
+            else:
+                self.log("Malformed GET_EVENT_COUNT response")
+        elif cmd == (RESPONSE_FLAG | CMD_GET_EVENT):
+            if len(payload) >= 10 and payload[0] == 0:
+                index = struct.unpack_from("<H", payload, 1)[0]
+                tick = struct.unpack_from("<I", payload, 3)[0]
+                event_type = payload[7]
+                arg0, arg1 = payload[8], payload[9]
+                self.log(
+                    f"Event[{index}] t={tick} ms "
+                    f"{EVENT_TYPE_TEXT.get(event_type, f'type-0x{event_type:02X}')} "
+                    f"arg0={arg0} arg1={arg1}"
+                )
+                if self.events_collect_active:
+                    self.events_next_index = index + 1
+                    self._request_next_event()
+            elif len(payload) >= 1:
+                self.log(f"Get event response: {status_name(payload[0])}")
+                self.events_collect_active = False
+            else:
+                self.log("Malformed GET_EVENT response")
         else:
             self.log(f"RX unknown frame cmd=0x{cmd:02X} seq=0x{seq:02X} payload={payload.hex(' ')}")
 

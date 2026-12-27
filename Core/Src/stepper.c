@@ -47,8 +47,7 @@ static uint16_t stepper_steps_per_rev = (uint16_t)STEPPER_HALF_STEPS_PER_REV;
 static int32_t stepper_min_mdeg = STEPPER_DEFAULT_MIN_MDEG;
 static int32_t stepper_max_mdeg = STEPPER_DEFAULT_MAX_MDEG;
 static uint8_t stepper_restore_position = 0U;
-static float stepper_vel_steps_ms = 0.0f;
-static float stepper_accum = 0.0f;
+static StepperProfile stepper_profile;
 static uint8_t stepper_phase = 0U;
 static volatile uint8_t stepper_busy = 0U;
 static volatile uint8_t stepper_enabled = 0U;
@@ -111,8 +110,8 @@ void Stepper_Init(void)
   stepper_min_mdeg = STEPPER_DEFAULT_MIN_MDEG;
   stepper_max_mdeg = STEPPER_DEFAULT_MAX_MDEG;
   stepper_restore_position = 0U;
-  stepper_vel_steps_ms = 0.0f;
-  stepper_accum = 0.0f;
+  stepper_profile.vel_steps_ms = 0.0f;
+  stepper_profile.accum = 0.0f;
   stepper_phase = 0U;
   stepper_busy = 0U;
   stepper_enabled = 0U;
@@ -122,13 +121,9 @@ void Stepper_Init(void)
 void Stepper_Tick1ms(void)
 {
   int32_t remaining;
-  int32_t dir;
   float vmax;
   float accel;
-  float v;
-  float abs_v;
-  int32_t abs_remaining;
-  float stop_steps;
+  int8_t delta;
 
   if ((stepper_busy == 0U) || (stepper_enabled == 0U) ||
       (stepper_emergency != 0U))
@@ -140,70 +135,23 @@ void Stepper_Tick1ms(void)
   if (remaining == 0)
   {
     stepper_busy = 0U;
-    stepper_vel_steps_ms = 0.0f;
-    stepper_accum = 0.0f;
+    stepper_profile.vel_steps_ms = 0.0f;
+    stepper_profile.accum = 0.0f;
     return;
   }
 
-  dir = (remaining > 0) ? 1 : -1;
-  vmax = 1.0f / (float)stepper_step_period_ms;      /* steps per ms */
-  accel = vmax / (float)STEPPER_ACCEL_TIME_MS;       /* steps/ms per ms */
-  v = stepper_vel_steps_ms;
+  vmax = 1.0f / (float)stepper_step_period_ms;
+  accel = vmax / (float)STEPPER_ACCEL_TIME_MS;
+  delta = Servo_LogicStepperStep(&stepper_profile, remaining, vmax, accel);
 
-  if ((v * (float)dir) < -1e-6f)
+  if (delta > 0)
   {
-    /* Moving away from the new target: brake to zero first. */
-    v += (float)dir * accel;
-    if ((v * (float)dir) > 0.0f)
-    {
-      v = 0.0f;
-    }
-  }
-  else
-  {
-    abs_v = (v >= 0.0f) ? v : -v;
-    abs_remaining = (remaining > 0) ? remaining : -remaining;
-    stop_steps = (abs_v * abs_v) / (2.0f * accel);
-
-    if ((abs_v > 0.0f) && ((float)abs_remaining <= (stop_steps + 0.5f)))
-    {
-      v -= (float)dir * accel;
-      if ((v * (float)dir) < 0.0f)
-      {
-        v = 0.0f;
-      }
-    }
-    else if (abs_v < vmax)
-    {
-      v += (float)dir * accel;
-      if (v > vmax)
-      {
-        v = vmax;
-      }
-      else if (v < -vmax)
-      {
-        v = -vmax;
-      }
-    }
-    else
-    {
-      v = (float)dir * vmax;
-    }
-  }
-
-  stepper_vel_steps_ms = v;
-  stepper_accum += v;
-
-  if (stepper_accum >= 1.0f)
-  {
-    stepper_accum -= 1.0f;
     stepper_phase = (uint8_t)((stepper_phase + 1U) & 7U);
     stepper_pos++;
     Stepper_ApplyPhase();
   }
-  else if (stepper_accum <= -1.0f)
+  else if (delta < 0)
   {
-    stepper_accum += 1.0f;
     stepper_phase = (uint8_t)((stepper_phase + 7U) & 7U);
     stepper_pos--;
     Stepper_ApplyPhase();
@@ -212,8 +160,8 @@ void Stepper_Tick1ms(void)
   if (stepper_pos == stepper_target)
   {
     stepper_busy = 0U;
-    stepper_vel_steps_ms = 0.0f;
-    stepper_accum = 0.0f;
+    stepper_profile.vel_steps_ms = 0.0f;
+    stepper_profile.accum = 0.0f;
   }
 }
 
@@ -234,8 +182,8 @@ uint8_t Stepper_MoveTo(int32_t target_steps)
   if (target_steps == stepper_pos)
   {
     stepper_busy = 0U;
-    stepper_vel_steps_ms = 0.0f;
-    stepper_accum = 0.0f;
+    stepper_profile.vel_steps_ms = 0.0f;
+    stepper_profile.accum = 0.0f;
   }
   else
   {
@@ -316,8 +264,8 @@ uint8_t Stepper_SetLimits(int32_t min_mdeg, int32_t max_mdeg)
   {
     stepper_target = stepper_pos;
     stepper_busy = 0U;
-    stepper_vel_steps_ms = 0.0f;
-    stepper_accum = 0.0f;
+    stepper_profile.vel_steps_ms = 0.0f;
+    stepper_profile.accum = 0.0f;
   }
   Stepper_Unlock(primask);
   return 1U;
@@ -364,8 +312,8 @@ void Stepper_RestorePosition(int32_t pos_steps)
   stepper_pos = pos_steps;
   stepper_target = pos_steps;
   stepper_busy = 0U;
-  stepper_vel_steps_ms = 0.0f;
-  stepper_accum = 0.0f;
+  stepper_profile.vel_steps_ms = 0.0f;
+  stepper_profile.accum = 0.0f;
   Stepper_Unlock(primask);
 }
 
@@ -391,13 +339,13 @@ uint8_t Stepper_SetSpeed(uint16_t step_period_ms)
   stepper_step_period_ms = step_period_ms;
   {
     float vmax = 1.0f / (float)step_period_ms;
-    if (stepper_vel_steps_ms > vmax)
+    if (stepper_profile.vel_steps_ms > vmax)
     {
-      stepper_vel_steps_ms = vmax;
+      stepper_profile.vel_steps_ms = vmax;
     }
-    else if (stepper_vel_steps_ms < -vmax)
+    else if (stepper_profile.vel_steps_ms < -vmax)
     {
-      stepper_vel_steps_ms = -vmax;
+      stepper_profile.vel_steps_ms = -vmax;
     }
   }
   Stepper_Unlock(primask);
@@ -417,8 +365,8 @@ void Stepper_Stop(void)
   uint32_t primask = Stepper_Lock();
 
   stepper_busy = 0U;
-  stepper_vel_steps_ms = 0.0f;
-  stepper_accum = 0.0f;
+  stepper_profile.vel_steps_ms = 0.0f;
+  stepper_profile.accum = 0.0f;
   stepper_enabled = 0U;
   stepper_target = stepper_pos;
   Stepper_AllOff();
@@ -432,8 +380,8 @@ uint8_t Stepper_SetEnabled(uint8_t enable)
   if (enable == 0U)
   {
     stepper_busy = 0U;
-    stepper_vel_steps_ms = 0.0f;
-    stepper_accum = 0.0f;
+    stepper_profile.vel_steps_ms = 0.0f;
+    stepper_profile.accum = 0.0f;
     stepper_enabled = 0U;
     stepper_target = stepper_pos;
     Stepper_AllOff();
@@ -500,8 +448,8 @@ void Stepper_EmergencyStop(void)
 
   stepper_emergency = 1U;
   stepper_busy = 0U;
-  stepper_vel_steps_ms = 0.0f;
-  stepper_accum = 0.0f;
+  stepper_profile.vel_steps_ms = 0.0f;
+  stepper_profile.accum = 0.0f;
   stepper_enabled = 0U;
   stepper_target = stepper_pos;
   Stepper_AllOff();

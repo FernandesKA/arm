@@ -47,6 +47,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/servo_protocol.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/servo_logic.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/event_log.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/stepper.c
 )
 

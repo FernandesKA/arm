@@ -25,6 +25,7 @@
 #include <string.h>
 #include "stepper.h"
 #include "servo_logic.h"
+#include "event_log.h"
 
 typedef struct
 {
@@ -35,15 +36,12 @@ typedef struct
   uint8_t center_angle;
   uint8_t move_active;
   uint8_t stop_requested;
-  uint8_t prof_active;
   uint16_t step_period_ms;
   uint16_t pulse_us;
   float pos;
   float vel;
   float acc;
-  float prof_c[6];
-  float prof_t;
-  float prof_T;
+  ServoProfile profile;
 } ServoState;
 
 typedef struct
@@ -473,9 +471,9 @@ static void Servo_ForcePulse(uint8_t servo_index)
 
 static void Servo_ResetProfile(ServoState *servo)
 {
-  servo->prof_active = 0U;
-  servo->prof_t = 0.0f;
-  servo->prof_T = 0.0f;
+  servo->profile.active = 0U;
+  servo->profile.t = 0.0f;
+  servo->profile.T = 0.0f;
   servo->vel = 0.0f;
   servo->acc = 0.0f;
 }
@@ -491,17 +489,6 @@ static void Servo_PlanProfile(ServoState *servo)
   float a0 = servo->acc;
   float delta = (float)servo->target - p0;
   float dist = fabsf(delta);
-  float vmax = Servo_MaxSpeedDps(servo);
-  float amax = Servo_MaxAccelDps2(servo);
-  float jmax = Servo_MaxJerkDps3(servo);
-  float tv;
-  float ta;
-  float tj;
-  float tv0;
-  float ta0;
-  float T;
-  float T2;
-  float T3;
 
   if ((dist <= SERVO_POS_EPS_DEG) && (fabsf(v0) <= SERVO_VEL_EPS_DPS) &&
       (fabsf(a0) <= SERVO_ACC_EPS_DPS2))
@@ -512,35 +499,10 @@ static void Servo_PlanProfile(ServoState *servo)
     return;
   }
 
-  /* Lower bounds on duration for a rest-to-rest quintic profile:
-   * max |v| = 1.875 D/T, max |a| = 5.7735 D/T^2, max |j| = 60 D/T^3. */
-  tv = (1.875f * dist) / vmax;
-  ta = sqrtf((5.7735f * dist) / amax);
-  tj = cbrtf((60.0f * dist) / jmax);
-  /* Extra time to unwind existing velocity/acceleration when retargeting. */
-  tv0 = 2.0f * fabsf(v0) / amax;
-  ta0 = 2.0f * fabsf(a0) / jmax;
-
-  T = SERVO_MIN_PROFILE_S;
-  if (tv > T) { T = tv; }
-  if (ta > T) { T = ta; }
-  if (tj > T) { T = tj; }
-  if (tv0 > T) { T = tv0; }
-  if (ta0 > T) { T = ta0; }
-  /* Small margin for the motion occurring while retargeting. */
-  T *= 1.05f;
-
-  T2 = T * T;
-  T3 = T2 * T;
-  servo->prof_c[0] = p0;
-  servo->prof_c[1] = v0;
-  servo->prof_c[2] = 0.5f * a0;
-  servo->prof_c[3] = (20.0f * delta - 12.0f * v0 * T - 3.0f * a0 * T2) / (2.0f * T3);
-  servo->prof_c[4] = (-30.0f * delta + 16.0f * v0 * T + 3.0f * a0 * T2) / (2.0f * T2 * T2);
-  servo->prof_c[5] = (12.0f * delta - 6.0f * v0 * T - a0 * T2) / (2.0f * T2 * T3);
-  servo->prof_t = 0.0f;
-  servo->prof_T = T;
-  servo->prof_active = 1U;
+  Servo_LogicProfilePlan(&servo->profile, p0, v0, a0, (float)servo->target,
+                         Servo_MaxSpeedDps(servo),
+                         Servo_MaxAccelDps2(servo),
+                         Servo_MaxJerkDps3(servo));
 }
 
 /* Smoothly decelerate to zero velocity using the jerk-limited profile limits.
@@ -590,13 +552,11 @@ static void Servo_UpdateStop(ServoState *servo, uint8_t servo_index)
 
 static void Servo_EvalProfile(ServoState *servo, uint8_t servo_index)
 {
-  float *c = servo->prof_c;
-  float t = servo->prof_t + SERVO_TICK_DT_S;
   float pos;
   float vel;
   float acc;
 
-  if (t >= servo->prof_T)
+  if (Servo_LogicProfileStep(&servo->profile, SERVO_TICK_DT_S, &pos, &vel, &acc) == 0U)
   {
     servo->pos = (float)servo->target;
     servo->current = servo->target;
@@ -605,13 +565,6 @@ static void Servo_EvalProfile(ServoState *servo, uint8_t servo_index)
     Servo_ApplyPulse(servo_index);
     return;
   }
-
-  servo->prof_t = t;
-  pos = ((((c[5] * t + c[4]) * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0];
-  vel = ((((5.0f * c[5] * t + 4.0f * c[4]) * t + 3.0f * c[3]) * t +
-          2.0f * c[2]) * t) + c[1];
-  acc = (((20.0f * c[5] * t + 12.0f * c[4]) * t + 6.0f * c[3]) * t) +
-        2.0f * c[2];
 
   servo->pos = Servo_ClampAngle(pos);
   servo->vel = vel;
@@ -925,7 +878,7 @@ static void Servo_SetRawTargetInternal(uint8_t servo_index, uint8_t raw_angle)
     {
       if (fabsf(servo->vel) > SERVO_VEL_EPS_DPS)
       {
-        servo->prof_active = 0U;
+        servo->profile.active = 0U;
         servo->stop_requested = 1U;
       }
       else
@@ -955,7 +908,7 @@ static void Servo_TrajectoryStartPoint(uint32_t now)
     traj_start_angles[i] = servos[i].pos;
     traj_target_angles[i] = (float)point->raw_angles[i];
     servos[i].target = point->raw_angles[i];
-    servos[i].prof_active = 0U;
+    servos[i].profile.active = 0U;
     servos[i].move_active = 0U;
     servos[i].stop_requested = 0U;
     servos[i].vel = 0.0f;
@@ -1052,7 +1005,7 @@ static void Servo_UpdateNormalMotion(void)
       {
         Servo_UpdateStop(servo, (uint8_t)i);
       }
-      else if (servo->prof_active == 0U)
+      else if (servo->profile.active == 0U)
       {
         if (fabsf(servo->pos - (float)servo->target) <= SERVO_POS_EPS_DEG)
         {
@@ -1080,6 +1033,7 @@ static void Servo_FinishSelfTest(uint32_t now)
   self_test_running = 0U;
   self_test_settling = 0U;
   self_test_stepper_stage = 0U;
+  EventLog_Add(EVENT_SELF_TEST_DONE, 0U, 0U, HAL_GetTick());
   if (link_seen != 0U)
   {
     last_link_tick = now;
@@ -1125,7 +1079,7 @@ static void Servo_UpdateSelfTest(uint32_t now)
   if (self_test_settling == 0U)
   {
     if ((servo->pos == (float)servo->target) && (servo->vel == 0.0f) &&
-        (servo->acc == 0.0f) && (servo->prof_active == 0U))
+        (servo->acc == 0.0f) && (servo->profile.active == 0U))
     {
       self_test_settling = 1U;
       self_test_deadline = now + SERVO_SELF_TEST_SETTLE_MS;
@@ -1204,6 +1158,7 @@ static void Servo_CheckLinkState(uint32_t now)
     {
       link_timeout_fault = 1U;
       Servo_SaturatingInc(&link_timeout_count);
+      EventLog_Add(EVENT_LINK_TIMEOUT, 0U, 0U, HAL_GetTick());
       Stepper_LinkTimeoutStop();
       if (traj_running != 0U)
       {
@@ -1216,7 +1171,7 @@ static void Servo_CheckLinkState(uint32_t now)
         if ((fabsf(servo->vel) > SERVO_VEL_EPS_DPS) ||
             (fabsf(servo->pos - (float)servo->target) > SERVO_POS_EPS_DEG))
         {
-          servo->prof_active = 0U;
+          servo->profile.active = 0U;
           servo->stop_requested = 1U;
           servo->move_active = 1U;
         }
@@ -1236,6 +1191,7 @@ static void Servo_CheckLinkState(uint32_t now)
     {
       link_timeout_fault = 1U;
       Servo_SaturatingInc(&watchdog_trip_count);
+      EventLog_Add(EVENT_WATCHDOG_TRIP, 0U, 0U, HAL_GetTick());
       Servo_EmergencyStopInternal(1U);
     }
   }
@@ -1488,6 +1444,8 @@ void Servo_Init(void)
   }
 
   Servo_CaptureResetCause();
+  EventLog_Init();
+  EventLog_Add(EVENT_BOOT, reset_cause, 0U, HAL_GetTick());
   Servo_InitTickTimer();
 }
 
@@ -1771,7 +1729,7 @@ uint8_t Servo_SetSpeed(uint8_t servo_index, uint16_t step_period_ms)
   primask = Servo_Lock();
   servos[servo_index].step_period_ms = step_period_ms;
   if ((servos[servo_index].move_active != 0U) &&
-      (servos[servo_index].prof_active != 0U))
+      (servos[servo_index].profile.active != 0U))
   {
     Servo_PlanProfile(&servos[servo_index]);
   }
@@ -1802,6 +1760,7 @@ void Servo_Stop(void)
   self_test_stepper_stage = 0U;
   link_timeout_fault = 0U;
   Stepper_Stop();
+  EventLog_Add(EVENT_STOP, 0U, 0U, HAL_GetTick());
   Servo_ResetTrajectoryState();
 
   for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
@@ -1829,6 +1788,7 @@ void Servo_EmergencyStop(void)
 
   link_timeout_fault = 0U;
   Servo_SaturatingInc(&estop_count);
+  EventLog_Add(EVENT_ESTOP, 0U, 0U, HAL_GetTick());
   Servo_EmergencyStopInternal(0U);
   Servo_Unlock(primask);
 }
@@ -1844,6 +1804,7 @@ void Servo_ClearEmergencyStop(void)
     watchdog_tripped = 0U;
     link_timeout_fault = 0U;
     Stepper_ClearEmergencyStop();
+    EventLog_Add(EVENT_CLEAR_ESTOP, 0U, 0U, HAL_GetTick());
     Servo_ResetTrajectoryState();
 
     for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
@@ -1884,7 +1845,7 @@ uint8_t Servo_SetCalibration(uint8_t servo_index,
   if (servo->pos < (float)min_deg)
   {
     servo->pos = (float)min_deg;
-    servo->prof_active = 0U;
+    servo->profile.active = 0U;
     servo->move_active = 0U;
     servo->stop_requested = 0U;
     servo->vel = 0.0f;
@@ -1893,7 +1854,7 @@ uint8_t Servo_SetCalibration(uint8_t servo_index,
   else if (servo->pos > (float)max_deg)
   {
     servo->pos = (float)max_deg;
-    servo->prof_active = 0U;
+    servo->profile.active = 0U;
     servo->move_active = 0U;
     servo->stop_requested = 0U;
     servo->vel = 0.0f;
@@ -2042,6 +2003,7 @@ uint8_t Servo_SaveCalibration(void)
   if (ok != 0U)
   {
     calibration_default = 0U;
+    EventLog_Add(EVENT_CONFIG_SAVED, 0U, 0U, HAL_GetTick());
   }
   return ok;
 }

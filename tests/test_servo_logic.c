@@ -79,11 +79,102 @@ static void test_stepper_angle_conversion(void)
   CHECK(Servo_LogicMilliDegToSteps(-360000, 2048U) == -2048);
 }
 
+static void test_s_curve_profile(void)
+{
+  ServoProfile profile;
+  const float p0 = 10.0f;
+  const float p1 = 100.0f;
+  float pos = p0;
+  float vel = 0.0f;
+  float acc = 0.0f;
+  float max_pos = p0;
+  float max_vel = 0.0f;
+  float mid_pos = 0.0f;
+  int steps = 0;
+  const float dt = 0.001f;
+
+  Servo_LogicProfilePlan(&profile, p0, 0.0f, 0.0f, p1, 200.0f, 1333.333f, 26666.67f);
+  CHECK(profile.active == 1U);
+  while (Servo_LogicProfileStep(&profile, dt, &pos, &vel, &acc) != 0U)
+  {
+    steps++;
+    if (pos > max_pos) { max_pos = pos; }
+    if (vel > max_vel) { max_vel = vel; }
+    if (steps == (int)(profile.T / dt / 2.0f)) { mid_pos = pos; }
+    CHECK(steps < 5000);
+  }
+  CHECK(pos >= p1 - 0.01f && pos <= p1 + 0.01f);
+  CHECK(max_pos <= p1 + 0.05f);
+  CHECK(max_vel <= 200.0f);
+  CHECK(mid_pos > (p0 + p1) * 0.48f && mid_pos < (p0 + p1) * 0.52f);
+
+  /* Retarget from mid-move: profile stays finite and continuous in position. */
+  Servo_LogicProfilePlan(&profile, 50.0f, 120.0f, 0.0f, 20.0f, 200.0f, 1333.333f, 26666.67f);
+  pos = 50.0f;
+  while (Servo_LogicProfileStep(&profile, dt, &pos, &vel, &acc) != 0U)
+  {
+  }
+  CHECK(profile.active == 0U);
+}
+
+static void test_stepper_profile(void)
+{
+  StepperProfile profile = {0.0f, 0.0f};
+  int32_t pos = 0;
+  const int32_t target = 256;
+  const float vmax = 1.0f / 3.0f;
+  const float accel = vmax / 120.0f;
+  int ticks = 0;
+  int32_t max_pos = 0;
+
+  while (pos != target && ticks < 5000)
+  {
+    int8_t delta = Servo_LogicStepperStep(&profile, target - pos, vmax, accel);
+    pos += delta;
+    if (pos > max_pos) { max_pos = pos; }
+    CHECK(profile.vel_steps_ms <= vmax + 1e-6f);
+    CHECK(profile.vel_steps_ms >= -1e-6f);
+    ticks++;
+  }
+  CHECK(pos == target);
+  CHECK(max_pos <= target);
+  CHECK(ticks > 768 && ticks < 1200);
+
+  /* Reverse direction must be symmetric in step count and never overshoot. */
+  StepperProfile rev = {0.0f, 0.0f};
+  int32_t rpos = 0;
+  const int32_t rtarget = -256;
+  int rticks = 0;
+  while (rpos != rtarget && rticks < 5000)
+  {
+    int8_t delta = Servo_LogicStepperStep(&rev, rtarget - rpos, vmax, accel);
+    rpos += delta;
+    CHECK(rpos >= rtarget);
+    rticks++;
+  }
+  CHECK(rpos == rtarget);
+  CHECK(rticks == ticks);
+
+  /* Single-step move still completes. */
+  StepperProfile one = {0.0f, 0.0f};
+  int32_t opos = 0;
+  int oticks = 0;
+  while (opos != 1 && oticks < 1000)
+  {
+    opos += Servo_LogicStepperStep(&one, 1 - opos, vmax, accel);
+    oticks++;
+  }
+  CHECK(opos == 1);
+  CHECK(oticks < 1000);
+}
+
 int main(void)
 {
   test_crc16();
   test_calibration_mapping();
   test_stepper_angle_conversion();
+  test_s_curve_profile();
+  test_stepper_profile();
 
   if (failures != 0)
   {

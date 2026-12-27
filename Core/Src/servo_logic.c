@@ -7,6 +7,9 @@
 
 #include "servo_logic.h"
 
+#include <math.h>
+#include <stddef.h>
+
 uint16_t Servo_LogicCrc16Update(uint16_t crc, uint8_t byte)
 {
   crc ^= (uint16_t)((uint16_t)byte << 8);
@@ -115,4 +118,160 @@ int32_t Servo_LogicStepsToMilliDeg(int32_t steps, uint16_t steps_per_rev)
     return (int32_t)((numerator + half_den) / (int64_t)steps_per_rev);
   }
   return (int32_t)((numerator - half_den) / (int64_t)steps_per_rev);
+}
+
+void Servo_LogicProfilePlan(ServoProfile *profile,
+                            float p0,
+                            float v0,
+                            float a0,
+                            float target,
+                            float vmax,
+                            float amax,
+                            float jmax)
+{
+  float delta = target - p0;
+  float dist = fabsf(delta);
+  float tv = (1.875f * dist) / vmax;
+  float ta = sqrtf((5.7735f * dist) / amax);
+  float tj = cbrtf((60.0f * dist) / jmax);
+  float tv0 = 2.0f * fabsf(v0) / amax;
+  float ta0 = 2.0f * fabsf(a0) / jmax;
+  float T = 0.02f;
+  float T2;
+  float T3;
+
+  if (tv > T) { T = tv; }
+  if (ta > T) { T = ta; }
+  if (tj > T) { T = tj; }
+  if (tv0 > T) { T = tv0; }
+  if (ta0 > T) { T = ta0; }
+  T *= 1.05f;
+
+  T2 = T * T;
+  T3 = T2 * T;
+  profile->c[0] = p0;
+  profile->c[1] = v0;
+  profile->c[2] = 0.5f * a0;
+  profile->c[3] = (20.0f * delta - 12.0f * v0 * T - 3.0f * a0 * T2) / (2.0f * T3);
+  profile->c[4] = (-30.0f * delta + 16.0f * v0 * T + 3.0f * a0 * T2) / (2.0f * T2 * T2);
+  profile->c[5] = (12.0f * delta - 6.0f * v0 * T - a0 * T2) / (2.0f * T2 * T3);
+  profile->t = 0.0f;
+  profile->T = T;
+  profile->active = 1U;
+}
+
+uint8_t Servo_LogicProfileStep(ServoProfile *profile,
+                               float dt,
+                               float *pos,
+                               float *vel,
+                               float *acc)
+{
+  float *c = profile->c;
+  float t = profile->t + dt;
+  float p;
+  float v;
+  float a;
+
+  if (t >= profile->T)
+  {
+    profile->t = profile->T;
+    profile->active = 0U;
+    return 0U;
+  }
+
+  profile->t = t;
+  p = ((((c[5] * t + c[4]) * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0];
+  v = ((((5.0f * c[5] * t + 4.0f * c[4]) * t + 3.0f * c[3]) * t +
+        2.0f * c[2]) * t) + c[1];
+  a = (((20.0f * c[5] * t + 12.0f * c[4]) * t + 6.0f * c[3]) * t) + 2.0f * c[2];
+  if (pos != NULL)
+  {
+    *pos = p;
+  }
+  if (vel != NULL)
+  {
+    *vel = v;
+  }
+  if (acc != NULL)
+  {
+    *acc = a;
+  }
+  return 1U;
+}
+
+int8_t Servo_LogicStepperStep(StepperProfile *profile,
+                              int32_t remaining_steps,
+                              float vmax_steps_ms,
+                              float accel_steps_ms2)
+{
+  int32_t dir;
+  float v;
+  float abs_v;
+  int32_t abs_remaining;
+  float stop_steps;
+
+  if (remaining_steps == 0)
+  {
+    profile->vel_steps_ms = 0.0f;
+    profile->accum = 0.0f;
+    return 0;
+  }
+
+  dir = (remaining_steps > 0) ? 1 : -1;
+  v = profile->vel_steps_ms;
+
+  if ((v * (float)dir) < -1e-6f)
+  {
+    v += (float)dir * accel_steps_ms2;
+    if ((v * (float)dir) > 0.0f)
+    {
+      v = 0.0f;
+    }
+  }
+  else
+  {
+    abs_v = (v >= 0.0f) ? v : -v;
+    abs_remaining = (remaining_steps > 0) ? remaining_steps : -remaining_steps;
+    stop_steps = (abs_v * abs_v) / (2.0f * accel_steps_ms2);
+
+    if ((abs_v > 0.0f) && ((float)abs_remaining <= (stop_steps + 0.5f)))
+    {
+      v -= (float)dir * accel_steps_ms2;
+      if ((v * (float)dir) < 0.0f)
+      {
+        v = 0.0f;
+      }
+    }
+    else if (abs_v < vmax_steps_ms)
+    {
+      v += (float)dir * accel_steps_ms2;
+      if (v > vmax_steps_ms)
+      {
+        v = vmax_steps_ms;
+      }
+      else if (v < -vmax_steps_ms)
+      {
+        v = -vmax_steps_ms;
+      }
+    }
+    else
+    {
+      v = (float)dir * vmax_steps_ms;
+    }
+  }
+
+  profile->vel_steps_ms = v;
+  profile->accum += v;
+
+  if (profile->accum >= 1.0f)
+  {
+    profile->accum -= 1.0f;
+    return 1;
+  }
+  if (profile->accum <= -1.0f)
+  {
+    profile->accum += 1.0f;
+    return -1;
+  }
+  return 0;
 }

@@ -62,6 +62,22 @@ CMD_STEPPER_SET_LIMITS = 0x22
 CMD_STEPPER_SET_STEPS_PER_REV = 0x23
 CMD_STEPPER_SET_RESTORE = 0x24
 CMD_STEPPER_GET_CONFIG = 0x25
+CMD_GET_EVENT_COUNT = 0x26
+CMD_GET_EVENT = 0x27
+CMD_CLEAR_EVENTS = 0x28
+
+EVENT_TYPE_TEXT = {
+    0x01: "boot",
+    0x02: "selftest-done",
+    0x03: "link-timeout",
+    0x04: "watchdog-trip",
+    0x05: "estop",
+    0x06: "clear-estop",
+    0x07: "calibration-saved",
+    0x08: "config-saved",
+    0x09: "stepper-zero",
+    0x0A: "stop",
+}
 
 STATUS_TEXT = {
     0x00: "OK",
@@ -447,6 +463,29 @@ def cmd_stepper_config(link, args):
     )
 
 
+def cmd_events(link, args):
+    p = link.request_status(CMD_GET_EVENT_COUNT)
+    require_len(p, 2)
+    count = struct.unpack_from("<H", p, 0)[0]
+    print(f"Event log: {count} event(s)")
+    for index in range(count):
+        p = link.request_status(CMD_GET_EVENT, struct.pack("<H", index))
+        require_len(p, 9)
+        tick = struct.unpack_from("<I", p, 2)[0]
+        event_type = p[6]
+        arg0, arg1 = p[7], p[8]
+        print(
+            f"[{index}] t={tick} ms "
+            f"{EVENT_TYPE_TEXT.get(event_type, f'type-0x{event_type:02X}')} "
+            f"arg0={arg0} arg1={arg1}"
+        )
+
+
+def cmd_clear_events(link, args):
+    link.request_status(CMD_CLEAR_EVENTS)
+    print("Event log cleared")
+
+
 def cmd_diag(link, args):
     p = link.request_status(CMD_GET_DIAG)
     require_len(p, 13)
@@ -479,6 +518,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("clear-estop").set_defaults(func=cmd_clear_estop)
     sub.add_parser("save").set_defaults(func=cmd_save)
     sub.add_parser("diag").set_defaults(func=cmd_diag)
+    sub.add_parser("events").set_defaults(func=cmd_events)
+    sub.add_parser("clear-events").set_defaults(func=cmd_clear_events)
     sub.add_parser("traj-start").set_defaults(func=cmd_traj_start)
     sub.add_parser("traj-clear").set_defaults(func=cmd_traj_clear)
     sub.add_parser("get-watchdog").set_defaults(func=cmd_get_watchdog)

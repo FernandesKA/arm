@@ -35,6 +35,12 @@
   обесточиванием катушек (`STEPPER_SELF_TEST_HALF_STEPS` в `stepper.h`).
 - Бинарный протокол v2: CRC16-CCITT-FALSE, sequence number, кэш ответов и
   повторная отправка без повторного выполнения команды.
+- USART1 RX/TX через DMA: RX — циклический буфер + IDLE line, TX — DMA из
+  кольцевого буфера; при переполнении TX кольца выставляется флаг 0x80 в
+  `GET_STATUS` и растёт счётчик в `GET_DIAG`.
+- Кольцевой журнал событий (32 записи): загрузка, self-test, timeout, watchdog,
+  e-stop, калибровка/конфиг, zero шаговика, STOP; выгрузка через
+  `GET_EVENT_COUNT`/`GET_EVENT`/`CLEAR_EVENTS` (кнопка Events и CLI `events`).
 - Hardware IWDG (LSI/128, reload 4095, ~16 с).
 - Python/Tkinter GUI для управления, калибровки, траекторий и шаговика.
 
@@ -124,11 +130,17 @@ Host unit-тесты (не требуют STM32):
 ./tests/run_tests.sh
 ```
 
-Скрипт компилирует `/usr/bin/cc` тест `tests/test_servo_logic.c` совместно с
-`Core/Src/servo_logic.c` (CRC16, калибровочное отображение углов, пересчёт
-градусы↔полушаги) и запускает Python-тесты `tests/test_proto.py` (сборка кадров,
-CRC, извлечение/валидация кадров протокола, парсер CLI). Сборка host-тестов идёт
-в `build/host-tests/`.
+Скрипт компилирует `/usr/bin/cc`:
+- `tests/test_servo_logic.c` + `Core/Src/servo_logic.c` — CRC16, отображение
+  углов, градусы↔полушаги, S-кривая (симметрия/отсутствие overshoot), профиль
+  разгона шаговика;
+- `tests/test_protocol.c` + `Core/Src/servo_protocol.c` со стабами HAL
+  (`tests/stubs/`) и моками UART/Servo/Stepper/EventLog — валидные/битые кадры,
+  кэш sequence, ошибки длины/канала/угла, busy/e-stop, флаги TX overflow,
+  лимиты шаговика, события, диагностика, stress-тест 200 команд/100 статусов;
+- Python-тесты `tests/test_proto.py` (кадры, CRC, парсер CLI).
+
+Сборка host-тестов идёт в `build/host-tests/`.
 
 ## Прошивка
 
@@ -150,11 +162,14 @@ python3 tools/servo_gui.py
 Возможности GUI: выбор порта и подключение, ползунки серв 0–180°, STOP/E-STOP/
 Clear E-STOP, статус, Diag (диагностика/причина сброса/счётчики) и версия,
 скорость, телеметрия, калибровка (обычный режим и
-wizard через Calibration mode), траектории, панель шаговика (Move в градусах и
-полушагах, Set 0° — калибровка нуля по текущему положению, Status, Stop/release,
-Enable/Disable, скорость мс/полушаг; статус показывает позицию и цель в градусах
-и полушагах). GUI раз в секунду отправляет keepalive `PING`, чтобы длительное
-движение не прерывалось command timeout.
+wizard через Calibration mode), траектории (очередь, сохранение/загрузка JSON),
+панель шаговика (Move в градусах и полушагах, Set 0° — калибровка нуля по
+текущему положению, Status, Stop/release, Enable/Disable, скорость мс/полушаг,
+лимиты/шаги на оборот/restore; шкала с лимитами и маркерами позиции/цели),
+график телеметрии (текущие позиции сплошными линиями, цели пунктиром, флаги),
+окно Settings (таймауты, load limit, диагностика, пресеты шаговика, события).
+GUI раз в секунду отправляет keepalive `PING`, чтобы длительное движение не
+прерывалось command timeout.
 
 ### CLI
 
@@ -174,6 +189,8 @@ python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-steps-per-rev 4096
 python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-restore 1
 python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-config
 python3 tools/servo_cli.py -p /dev/ttyUSB0 diag
+python3 tools/servo_cli.py -p /dev/ttyUSB0 events
+python3 tools/servo_cli.py -p /dev/ttyUSB0 clear-events
 python3 tools/servo_cli.py -p /dev/ttyUSB0 save
 ```
 
@@ -245,6 +262,9 @@ CRC считается по `command, length, sequence, payload`. Ответ: `c
 | 0x23 | STEPPER_SET_STEPS_PER_REV | `[steps_per_rev u16]` → `[status]` |
 | 0x24 | STEPPER_SET_RESTORE | `[enable 0/1]` → `[status]` |
 | 0x25 | STEPPER_GET_CONFIG | `[]` → `[status, steps_per_rev u16, min_mdeg i32, max_mdeg i32, restore]` |
+| 0x26 | GET_EVENT_COUNT | `[]` → `[status, count u16]` |
+| 0x27 | GET_EVENT | `[index u16]` → `[status, index u16, tick u32, type, arg0, arg1]` |
+| 0x28 | CLEAR_EVENTS | `[]` → `[status]` |
 
 ### Статусы
 
@@ -324,4 +344,4 @@ CMakeLists.txt           корневой CMake (stepper.c и servo_protocol.c �
 ## Версия
 
 - Протокол: v2
-- Прошивка: 0.8.0
+- Прошивка: 0.9.0

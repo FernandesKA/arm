@@ -32,6 +32,41 @@ uint8_t Servo_LogicRawToLogical(uint8_t raw_deg,
 int32_t Servo_LogicMilliDegToSteps(int32_t milli_deg, uint16_t steps_per_rev);
 int32_t Servo_LogicStepsToMilliDeg(int32_t steps, uint16_t steps_per_rev);
 
+/* Quintic S-curve reference profile (C2 continuous, jerk-limited). */
+typedef struct
+{
+  float c[6];
+  float T;
+  float t;
+  uint8_t active;
+} ServoProfile;
+
+void Servo_LogicProfilePlan(ServoProfile *profile,
+                            float p0,
+                            float v0,
+                            float a0,
+                            float target,
+                            float vmax,
+                            float amax,
+                            float jmax);
+uint8_t Servo_LogicProfileStep(ServoProfile *profile,
+                               float dt,
+                               float *pos,
+                               float *vel,
+                               float *acc);
+
+/* Trapezoidal stepper velocity profile (1 ms tick, returns step -1/0/+1). */
+typedef struct
+{
+  float vel_steps_ms;
+  float accum;
+} StepperProfile;
+
+int8_t Servo_LogicStepperStep(StepperProfile *profile,
+                              int32_t remaining_steps,
+                              float vmax_steps_ms,
+                              float accel_steps_ms2);
+
 #ifdef __cplusplus
 }
 #endif

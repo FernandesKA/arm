@@ -11,6 +11,7 @@
 #include "usart.h"
 #include "stepper.h"
 #include "servo_logic.h"
+#include "event_log.h"
 
 #define RESPONSE_CACHE_SIZE 8U
 #define PROTO_FRAME_MAX_SIZE (7U + PROTO_MAX_PAYLOAD)
@@ -148,6 +149,10 @@ static void Protocol_BuildStatusPayload(uint8_t response[10])
 {
   response[0] = PROTO_STATUS_OK;
   response[1] = Servo_GetStatusFlags();
+  if (Uart_HasTxOverflow() != 0U)
+  {
+    response[1] |= 0x80U;
+  }
   for (uint8_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
   {
     response[2U + i] = Servo_GetCurrentAngle(i);
@@ -400,6 +405,7 @@ static void Protocol_HandleFrame(uint8_t cmd,
         Protocol_SendStatus(cmd, PROTO_STATUS_FLASH_ERROR, seq);
         return;
       }
+      EventLog_Add(EVENT_CALIBRATION_SAVED, (uint8_t)(channel - 1U), 0U, HAL_GetTick());
 
       Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
       return;
@@ -554,6 +560,7 @@ static void Protocol_HandleFrame(uint8_t cmd,
         Protocol_SendStatus(cmd, PROTO_STATUS_FLASH_ERROR, seq);
         return;
       }
+      EventLog_Add(EVENT_CALIBRATION_SAVED, channel, 1U, HAL_GetTick());
       Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
       return;
     }
@@ -866,6 +873,7 @@ static void Protocol_HandleFrame(uint8_t cmd,
         Protocol_SendStatus(cmd, PROTO_STATUS_BUSY, seq);
         return;
       }
+      EventLog_Add(EVENT_STEPPER_ZERO, 0U, 0U, HAL_GetTick());
       Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
       return;
     }
@@ -993,6 +1001,67 @@ static void Protocol_HandleFrame(uint8_t cmd,
       Protocol_WriteInt32LE(&response[7], max_mdeg);
       response[11] = Stepper_GetRestorePosition();
       Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 12U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_GET_EVENT_COUNT:
+    {
+      uint8_t response[3];
+      uint16_t count;
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      count = EventLog_Count();
+      response[0] = PROTO_STATUS_OK;
+      response[1] = (uint8_t)(count & 0xFFU);
+      response[2] = (uint8_t)((count >> 8) & 0xFFU);
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 3U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_GET_EVENT:
+    {
+      uint8_t response[12];
+      uint16_t index;
+      uint32_t tick;
+      uint8_t type = 0U;
+      uint8_t arg0 = 0U;
+      uint8_t arg1 = 0U;
+
+      if (length != 2U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      index = (uint16_t)payload[0] | (uint16_t)((uint16_t)payload[1] << 8);
+      if (EventLog_Get(index, &tick, &type, &arg0, &arg1) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      response[0] = PROTO_STATUS_OK;
+      response[1] = (uint8_t)(index & 0xFFU);
+      response[2] = (uint8_t)((index >> 8) & 0xFFU);
+      Protocol_WriteInt32LE(&response[3], (int32_t)tick);
+      response[7] = type;
+      response[8] = arg0;
+      response[9] = arg1;
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 10U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_CLEAR_EVENTS:
+    {
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      EventLog_Clear();
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
       return;
     }
 
