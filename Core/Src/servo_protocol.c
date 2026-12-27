@@ -9,6 +9,7 @@
 #include "servo_protocol.h"
 #include "tim.h"
 #include "usart.h"
+#include "stepper.h"
 
 #define RESPONSE_CACHE_SIZE 8U
 #define PROTO_FRAME_MAX_SIZE (7U + PROTO_MAX_PAYLOAD)
@@ -48,6 +49,24 @@ static uint8_t response_cache_next = 0U;
 static uint16_t telemetry_interval_ms = 0U;
 static uint32_t telemetry_last_tick = 0U;
 static uint8_t telemetry_seq = 0U;
+
+static int32_t Protocol_ReadInt32LE(const uint8_t *data)
+{
+  uint32_t value = (uint32_t)data[0] |
+                   ((uint32_t)data[1] << 8) |
+                   ((uint32_t)data[2] << 16) |
+                   ((uint32_t)data[3] << 24);
+  return (int32_t)value;
+}
+
+static void Protocol_WriteInt32LE(uint8_t *data, int32_t value)
+{
+  uint32_t v = (uint32_t)value;
+  data[0] = (uint8_t)(v & 0xFFU);
+  data[1] = (uint8_t)((v >> 8) & 0xFFU);
+  data[2] = (uint8_t)((v >> 16) & 0xFFU);
+  data[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
 
 static uint16_t Protocol_Crc16Update(uint16_t crc, uint8_t byte)
 {
@@ -674,6 +693,253 @@ static void Protocol_HandleFrame(uint8_t cmd,
         return;
       }
       Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_SET_WATCHDOG:
+    {
+      uint16_t command_timeout;
+      uint16_t watchdog_timeout;
+
+      if (length != 4U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      command_timeout = (uint16_t)payload[0] |
+                        (uint16_t)((uint16_t)payload[1] << 8);
+      watchdog_timeout = (uint16_t)payload[2] |
+                         (uint16_t)((uint16_t)payload[3] << 8);
+      if (Servo_SetTimeouts(command_timeout, watchdog_timeout) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_GET_WATCHDOG:
+    {
+      uint16_t command_timeout;
+      uint16_t watchdog_timeout;
+      uint8_t response[5];
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      Servo_GetTimeouts(&command_timeout, &watchdog_timeout);
+      response[0] = PROTO_STATUS_OK;
+      response[1] = (uint8_t)(command_timeout & 0xFFU);
+      response[2] = (uint8_t)((command_timeout >> 8) & 0xFFU);
+      response[3] = (uint8_t)(watchdog_timeout & 0xFFU);
+      response[4] = (uint8_t)((watchdog_timeout >> 8) & 0xFFU);
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 5U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_SET_LOAD_LIMIT:
+    {
+      if (length != 1U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      if (Servo_SetMaxActiveChannels(payload[0]) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_GET_LOAD_LIMIT:
+    {
+      uint8_t response[2];
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      response[0] = PROTO_STATUS_OK;
+      response[1] = Servo_GetMaxActiveChannels();
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 2U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_TARGET:
+    {
+      int32_t target_steps;
+
+      if (length != 4U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      if (Protocol_CheckMotionAllowed(cmd, seq) == 0U)
+      {
+        return;
+      }
+      target_steps = Protocol_ReadInt32LE(payload);
+      if (Stepper_MoveTo(target_steps) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_EMERGENCY_STOP, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_GET_STATUS:
+    {
+      uint8_t response[13];
+      uint8_t busy;
+      uint8_t enabled;
+      int32_t pos_steps;
+      int32_t target_steps;
+      uint16_t period_ms;
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      Stepper_GetStatus(&busy, &enabled, &pos_steps, &target_steps);
+      period_ms = Stepper_GetSpeed();
+      response[0] = PROTO_STATUS_OK;
+      response[1] = busy;
+      response[2] = enabled;
+      Protocol_WriteInt32LE(&response[3], pos_steps);
+      Protocol_WriteInt32LE(&response[7], target_steps);
+      response[11] = (uint8_t)(period_ms & 0xFFU);
+      response[12] = (uint8_t)((period_ms >> 8) & 0xFFU);
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 13U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_SET_SPEED:
+    {
+      uint16_t period_ms;
+
+      if (length != 2U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      period_ms = (uint16_t)payload[0] | (uint16_t)((uint16_t)payload[1] << 8);
+      if (Stepper_SetSpeed(period_ms) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_SPEED, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_STOP:
+    {
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      Stepper_Stop();
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_ENABLE:
+    {
+      uint8_t enable;
+
+      if (length != 1U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      enable = payload[0];
+      if (enable > 1U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      if ((enable != 0U) && (Servo_IsEmergencyStopped() != 0U))
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_EMERGENCY_STOP, seq);
+        return;
+      }
+      if (Stepper_SetEnabled(enable) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_EMERGENCY_STOP, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_SET_ZERO:
+    {
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      if (Stepper_SetZero() == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_BUSY, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_TARGET_DEG:
+    {
+      int32_t target_mdeg;
+
+      if (length != 4U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      if (Protocol_CheckMotionAllowed(cmd, seq) == 0U)
+      {
+        return;
+      }
+      target_mdeg = Protocol_ReadInt32LE(payload);
+      if (Stepper_MoveToMilliDeg(target_mdeg) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_EMERGENCY_STOP, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_GET_ANGLE:
+    {
+      uint8_t response[11];
+      int32_t pos_mdeg;
+      int32_t target_mdeg;
+      uint16_t steps_per_rev;
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      Stepper_GetAngleMilliDeg(&pos_mdeg, &target_mdeg);
+      steps_per_rev = Stepper_GetStepsPerRev();
+      response[0] = PROTO_STATUS_OK;
+      Protocol_WriteInt32LE(&response[1], pos_mdeg);
+      Protocol_WriteInt32LE(&response[5], target_mdeg);
+      response[9] = (uint8_t)(steps_per_rev & 0xFFU);
+      response[10] = (uint8_t)((steps_per_rev >> 8) & 0xFFU);
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 11U, seq, 1U);
       return;
     }
 

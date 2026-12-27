@@ -10,6 +10,7 @@ CRC16-CCITT-FALSE over CMD + LEN + SEQ + PAYLOAD.
 """
 
 import queue
+import struct
 import sys
 import threading
 import time
@@ -49,6 +50,18 @@ CMD_TRAJ_START = 0x11
 CMD_TRAJ_CLEAR = 0x12
 CMD_SET_TELEMETRY = 0x13
 CMD_SAVE_CONFIG = 0x14
+CMD_SET_WATCHDOG = 0x15
+CMD_GET_WATCHDOG = 0x16
+CMD_SET_LOAD_LIMIT = 0x17
+CMD_GET_LOAD_LIMIT = 0x18
+CMD_STEPPER_TARGET = 0x19
+CMD_STEPPER_GET_STATUS = 0x1A
+CMD_STEPPER_SET_SPEED = 0x1B
+CMD_STEPPER_STOP = 0x1C
+CMD_STEPPER_ENABLE = 0x1D
+CMD_STEPPER_SET_ZERO = 0x1E
+CMD_STEPPER_TARGET_DEG = 0x1F
+CMD_STEPPER_GET_ANGLE = 0x20
 
 STATUS_TEXT = {
     0x00: "OK",
@@ -73,6 +86,7 @@ STATUS_FLAG_TEXT = [
     (0x08, "pwm-off"),
     (0x10, "default-calibration"),
     (0x20, "calibration-mode"),
+    (0x40, "watchdog-timeout"),
 ]
 
 SERVO_COUNT = 4
@@ -149,6 +163,19 @@ class ServoGui:
         self.traj_duration_var = tk.StringVar(value="1000")
         self.traj_count_var = tk.StringVar(value="Queued points: 0")
         self.telemetry_var = tk.StringVar(value="0")
+        self.stepper_target_var = tk.StringVar(value="0")
+        self.stepper_deg_var = tk.StringVar(value="90")
+        self.stepper_speed_var = tk.StringVar(value="3")
+        self.stepper_status_var = tk.StringVar(value="Stepper: unknown")
+        self.stepper_pos_mdeg = None
+        self.stepper_target_mdeg = None
+        self.stepper_pos_steps = None
+        self.stepper_target_steps = None
+        self.stepper_busy = None
+        self.stepper_enabled = None
+        self.stepper_period = None
+        self.keepalive_after_id = None
+        self.keepalive_seq = None
 
         self._build_ui()
         self._refresh_ports()
@@ -269,6 +296,31 @@ class ServoGui:
         ttk.Button(traj_frame, text="Clear trajectory", command=self.traj_clear).pack(side=tk.LEFT, padx=2)
         ttk.Label(traj_frame, textvariable=self.traj_count_var).pack(side=tk.LEFT, padx=(12, 2))
 
+        stepper_frame = ttk.LabelFrame(self.root, text="Stepper (ULN2003AN, PA0..PA3)", padding=6)
+        stepper_frame.pack(fill=tk.X, padx=8, pady=4)
+
+        stepper_row1 = ttk.Frame(stepper_frame)
+        stepper_row1.pack(fill=tk.X, pady=2)
+        ttk.Label(stepper_row1, text="Target deg:").pack(side=tk.LEFT)
+        ttk.Entry(stepper_row1, textvariable=self.stepper_deg_var, width=8).pack(side=tk.LEFT, padx=(4, 6))
+        ttk.Button(stepper_row1, text="Move °", command=self.stepper_move_deg).pack(side=tk.LEFT, padx=2)
+        ttk.Button(stepper_row1, text="Set 0°", command=self.stepper_set_zero).pack(side=tk.LEFT, padx=(8, 2))
+        ttk.Button(stepper_row1, text="Status", command=self.stepper_get_status).pack(side=tk.LEFT, padx=2)
+        ttk.Button(stepper_row1, text="Stop / release", command=self.stepper_stop).pack(side=tk.LEFT, padx=2)
+        ttk.Button(stepper_row1, text="Enable hold", command=lambda: self.stepper_enable(1)).pack(side=tk.LEFT, padx=2)
+        ttk.Button(stepper_row1, text="Disable", command=lambda: self.stepper_enable(0)).pack(side=tk.LEFT, padx=2)
+
+        stepper_row2 = ttk.Frame(stepper_frame)
+        stepper_row2.pack(fill=tk.X, pady=2)
+        ttk.Label(stepper_row2, text="Target half-steps:").pack(side=tk.LEFT)
+        ttk.Entry(stepper_row2, textvariable=self.stepper_target_var, width=8).pack(side=tk.LEFT, padx=(4, 6))
+        ttk.Button(stepper_row2, text="Move steps", command=self.stepper_move).pack(side=tk.LEFT, padx=2)
+        ttk.Label(stepper_row2, text="ms/half-step:").pack(side=tk.LEFT, padx=(12, 2))
+        ttk.Entry(stepper_row2, textvariable=self.stepper_speed_var, width=5).pack(side=tk.LEFT, padx=(2, 4))
+        ttk.Button(stepper_row2, text="Set speed", command=self.stepper_set_speed).pack(side=tk.LEFT, padx=2)
+
+        ttk.Label(stepper_frame, textvariable=self.stepper_status_var).pack(fill=tk.X, pady=(2, 0))
+
         log_frame = ttk.LabelFrame(self.root, text="Log", padding=6)
         log_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
 
@@ -356,9 +408,30 @@ class ServoGui:
         reader = threading.Thread(target=self._reader_loop, args=(ser,), daemon=True)
         reader.start()
         self.root.after(150, self.get_status)
+        self._schedule_keepalive()
+
+    def _schedule_keepalive(self) -> None:
+        if self.keepalive_after_id is not None:
+            self.root.after_cancel(self.keepalive_after_id)
+        self.keepalive_after_id = None
+        if self.connected:
+            self.keepalive_after_id = self.root.after(1000, self._send_keepalive)
+
+    def _send_keepalive(self) -> None:
+        self.keepalive_after_id = None
+        if not self.connected:
+            return
+        seq = self._next_seq()
+        frame = build_frame(CMD_PING, b"", seq)
+        if self._write_raw(frame):
+            self.keepalive_seq = seq
+        self._schedule_keepalive()
 
     def disconnect(self) -> None:
         self.connected = False
+        if self.keepalive_after_id is not None:
+            self.root.after_cancel(self.keepalive_after_id)
+            self.keepalive_after_id = None
         self.pending.clear()
         ser = self.ser
         self.ser = None
@@ -499,6 +572,70 @@ class ServoGui:
     def send_ping(self) -> None:
         if self._send_frame(CMD_PING, b""):
             self.log("Ping")
+
+    def stepper_move(self) -> None:
+        try:
+            target = int(self.stepper_target_var.get(), 0)
+        except ValueError:
+            self.log("Invalid stepper target")
+            return
+        if self._send_frame(CMD_STEPPER_TARGET, struct.pack("<i", target)):
+            self.log(f"Stepper -> {target} half-steps")
+
+    def stepper_move_deg(self) -> None:
+        try:
+            degrees = float(self.stepper_deg_var.get().replace(",", "."))
+        except ValueError:
+            self.log("Invalid stepper target angle")
+            return
+        mdeg = int(round(degrees * 1000.0))
+        if self._send_frame(CMD_STEPPER_TARGET_DEG, struct.pack("<i", mdeg)):
+            self.log(f"Stepper -> {degrees:.3f}°")
+
+    def _refresh_stepper_label(self) -> None:
+        parts = []
+        if self.stepper_pos_mdeg is not None:
+            parts.append(f"pos={self.stepper_pos_mdeg / 1000.0:.2f}°")
+        if self.stepper_target_mdeg is not None:
+            parts.append(f"target={self.stepper_target_mdeg / 1000.0:.2f}°")
+        if self.stepper_pos_steps is not None:
+            parts.append(f"pos_steps={self.stepper_pos_steps}")
+        if self.stepper_target_steps is not None:
+            parts.append(f"target_steps={self.stepper_target_steps}")
+        if self.stepper_busy is not None:
+            parts.append("moving" if self.stepper_busy else "idle")
+        if self.stepper_enabled is not None:
+            parts.append("coils on" if self.stepper_enabled else "coils off")
+        if self.stepper_period is not None:
+            parts.append(f"{self.stepper_period} ms/half-step")
+        self.stepper_status_var.set("Stepper: " + ", ".join(parts) if parts else "Stepper: unknown")
+
+    def stepper_get_status(self) -> None:
+        if self._send_frame(CMD_STEPPER_GET_STATUS, b""):
+            self.log("Get stepper status")
+        if self._send_frame(CMD_STEPPER_GET_ANGLE, b""):
+            pass
+
+    def stepper_set_speed(self) -> None:
+        try:
+            period = int(self.stepper_speed_var.get(), 0)
+        except ValueError:
+            self.log("Invalid stepper speed")
+            return
+        if self._send_frame(CMD_STEPPER_SET_SPEED, struct.pack("<H", period)):
+            self.log(f"Stepper speed -> {period} ms/half-step")
+
+    def stepper_stop(self) -> None:
+        if self._send_frame(CMD_STEPPER_STOP, b""):
+            self.log("Stepper stop")
+
+    def stepper_enable(self, enable: int) -> None:
+        if self._send_frame(CMD_STEPPER_ENABLE, bytes([enable])):
+            self.log(f"Stepper enable -> {enable}")
+
+    def stepper_set_zero(self) -> None:
+        if self._send_frame(CMD_STEPPER_SET_ZERO, b""):
+            self.log("Stepper set zero")
 
     def get_version(self) -> None:
         if self._send_frame(CMD_GET_VERSION, b""):
@@ -687,7 +824,9 @@ class ServoGui:
             else:
                 self.log("Malformed GET_TARGET response")
         elif cmd == (RESPONSE_FLAG | CMD_PING):
-            if len(payload) >= 1:
+            if seq == self.keepalive_seq:
+                self.keepalive_seq = None
+            elif len(payload) >= 1:
                 self.log(f"Pong: {status_name(payload[0])}")
             else:
                 self.log("Malformed PING response")
@@ -752,6 +891,14 @@ class ServoGui:
             RESPONSE_FLAG | CMD_RESET_CALIBRATION,
             RESPONSE_FLAG | CMD_SAVE_CONFIG,
             RESPONSE_FLAG | CMD_SET_TELEMETRY,
+            RESPONSE_FLAG | CMD_SET_WATCHDOG,
+            RESPONSE_FLAG | CMD_SET_LOAD_LIMIT,
+            RESPONSE_FLAG | CMD_STEPPER_TARGET,
+            RESPONSE_FLAG | CMD_STEPPER_SET_SPEED,
+            RESPONSE_FLAG | CMD_STEPPER_STOP,
+            RESPONSE_FLAG | CMD_STEPPER_ENABLE,
+            RESPONSE_FLAG | CMD_STEPPER_SET_ZERO,
+            RESPONSE_FLAG | CMD_STEPPER_TARGET_DEG,
         ):
             names = {
                 RESPONSE_FLAG | CMD_STOP: "STOP",
@@ -764,6 +911,14 @@ class ServoGui:
                 RESPONSE_FLAG | CMD_RESET_CALIBRATION: "RESET_CALIBRATION",
                 RESPONSE_FLAG | CMD_SAVE_CONFIG: "SAVE_CONFIG",
                 RESPONSE_FLAG | CMD_SET_TELEMETRY: "SET_TELEMETRY",
+                RESPONSE_FLAG | CMD_SET_WATCHDOG: "SET_WATCHDOG",
+                RESPONSE_FLAG | CMD_SET_LOAD_LIMIT: "SET_LOAD_LIMIT",
+                RESPONSE_FLAG | CMD_STEPPER_TARGET: "STEPPER_TARGET",
+                RESPONSE_FLAG | CMD_STEPPER_SET_SPEED: "STEPPER_SET_SPEED",
+                RESPONSE_FLAG | CMD_STEPPER_STOP: "STEPPER_STOP",
+                RESPONSE_FLAG | CMD_STEPPER_ENABLE: "STEPPER_ENABLE",
+                RESPONSE_FLAG | CMD_STEPPER_SET_ZERO: "STEPPER_SET_ZERO",
+                RESPONSE_FLAG | CMD_STEPPER_TARGET_DEG: "STEPPER_TARGET_DEG",
             }
             if len(payload) >= 1:
                 self.log(f"{names[cmd]} response: {status_name(payload[0])}")
@@ -816,6 +971,55 @@ class ServoGui:
                 self.log(f"TRAJ_CLEAR response: {status_name(status)}")
             else:
                 self.log("Malformed TRAJ_CLEAR response")
+        elif cmd == (RESPONSE_FLAG | CMD_GET_WATCHDOG):
+            if len(payload) >= 5 and payload[0] == 0:
+                command_timeout = payload[1] | (payload[2] << 8)
+                watchdog_timeout = payload[3] | (payload[4] << 8)
+                self.log(
+                    f"Timeouts: command={command_timeout} ms, "
+                    f"watchdog={watchdog_timeout} ms"
+                )
+            elif len(payload) >= 1:
+                self.log(f"Get watchdog response: {status_name(payload[0])}")
+            else:
+                self.log("Malformed GET_WATCHDOG response")
+        elif cmd == (RESPONSE_FLAG | CMD_GET_LOAD_LIMIT):
+            if len(payload) >= 2 and payload[0] == 0:
+                self.log(f"Max active channels = {payload[1]}")
+            elif len(payload) >= 1:
+                self.log(f"Get load limit response: {status_name(payload[0])}")
+            else:
+                self.log("Malformed GET_LOAD_LIMIT response")
+        elif cmd == (RESPONSE_FLAG | CMD_STEPPER_GET_STATUS):
+            if len(payload) >= 13 and payload[0] == 0:
+                self.stepper_busy = payload[1]
+                self.stepper_enabled = payload[2]
+                self.stepper_pos_steps, self.stepper_target_steps = struct.unpack_from("<ii", payload, 3)
+                self.stepper_period = struct.unpack_from("<H", payload, 11)[0]
+                self._refresh_stepper_label()
+                self.log(
+                    f"Stepper steps: pos={self.stepper_pos_steps}, "
+                    f"target={self.stepper_target_steps}, busy={self.stepper_busy}, "
+                    f"enabled={self.stepper_enabled}, period={self.stepper_period} ms"
+                )
+            elif len(payload) >= 1:
+                self.log(f"Get stepper status response: {status_name(payload[0])}")
+            else:
+                self.log("Malformed STEPPER_GET_STATUS response")
+        elif cmd == (RESPONSE_FLAG | CMD_STEPPER_GET_ANGLE):
+            if len(payload) >= 11 and payload[0] == 0:
+                self.stepper_pos_mdeg, self.stepper_target_mdeg = struct.unpack_from("<ii", payload, 1)
+                steps_per_rev = struct.unpack_from("<H", payload, 9)[0]
+                self._refresh_stepper_label()
+                self.log(
+                    f"Stepper angle: pos={self.stepper_pos_mdeg / 1000.0:.2f}°, "
+                    f"target={self.stepper_target_mdeg / 1000.0:.2f}°, "
+                    f"half-steps/rev={steps_per_rev}"
+                )
+            elif len(payload) >= 1:
+                self.log(f"Get stepper angle response: {status_name(payload[0])}")
+            else:
+                self.log("Malformed STEPPER_GET_ANGLE response")
         else:
             self.log(f"RX unknown frame cmd=0x{cmd:02X} seq=0x{seq:02X} payload={payload.hex(' ')}")
 

@@ -21,17 +21,28 @@
 #include "tim.h"
 
 /* USER CODE BEGIN 0 */
+#include <math.h>
 #include <string.h>
+#include "stepper.h"
 
 typedef struct
 {
   uint8_t current;
   uint8_t target;
-  uint8_t move_start;
   uint8_t min_angle;
   uint8_t max_angle;
   uint8_t center_angle;
+  uint8_t move_active;
+  uint8_t stop_requested;
+  uint8_t prof_active;
   uint16_t step_period_ms;
+  uint16_t pulse_us;
+  float pos;
+  float vel;
+  float acc;
+  float prof_c[6];
+  float prof_t;
+  float prof_T;
 } ServoState;
 
 typedef struct
@@ -66,40 +77,51 @@ typedef struct
 #define SERVO_CAL_FLASH_ADDR     0x08060000UL
 #define SERVO_CAL_FLASH_SECTOR   FLASH_SECTOR_7
 
+#define SERVO_TICK_DT_S          0.001f
+#define SERVO_POS_EPS_DEG        0.0005f
+#define SERVO_VEL_EPS_DPS        0.05f
+#define SERVO_ACC_EPS_DPS2       0.5f
+#define SERVO_MIN_PROFILE_S      0.02f
+
 static const uint32_t servo_channels[SERVO_CHANNEL_COUNT] = {
   TIM_CHANNEL_1, TIM_CHANNEL_2, TIM_CHANNEL_3, TIM_CHANNEL_4
 };
 
 static ServoState servos[SERVO_CHANNEL_COUNT];
-static int8_t active_servo = -1;
-static uint8_t next_servo_check = 0U;
-static uint32_t last_step_tick = 0U;
+static volatile uint8_t max_active_channels = SERVO_DEFAULT_MAX_ACTIVE_CHANNELS;
+static volatile uint32_t servo_tick_ms = 0U;
 
-static uint8_t self_test_running = 0U;
+static volatile uint8_t self_test_running = 0U;
 static uint8_t self_test_servo = 0U;
 static uint8_t self_test_stage = 0U;
 static uint8_t self_test_settling = 0U;
+static uint8_t self_test_stepper_stage = 0U;
 static uint32_t self_test_deadline = 0U;
 
-static uint8_t link_seen = 0U;
-static uint32_t last_link_tick = 0U;
-static uint8_t link_timeout_fault = 0U;
+static volatile uint8_t link_seen = 0U;
+static volatile uint32_t last_link_tick = 0U;
+static volatile uint8_t link_timeout_fault = 0U;
+static volatile uint16_t command_timeout_ms = SERVO_LINK_TIMEOUT_MS;
+static volatile uint16_t watchdog_timeout_ms = SERVO_WATCHDOG_TIMEOUT_MS;
+static volatile uint8_t watchdog_tripped = 0U;
 
-static uint8_t emergency_stop_active = 0U;
-static uint8_t pwm_disabled = 0U;
+static volatile uint8_t emergency_stop_active = 0U;
+static volatile uint8_t pwm_disabled = 0U;
 static uint8_t calibration_default = 1U;
-static uint8_t calibration_mode = 0U;
+static volatile uint8_t calibration_mode = 0U;
 
 static ServoTrajectoryPoint traj_points[SERVO_TRAJECTORY_MAX_POINTS];
 static uint8_t traj_head = 0U;
 static uint8_t traj_tail = 0U;
 static uint8_t traj_count = 0U;
-static uint8_t traj_running = 0U;
+static volatile uint8_t traj_running = 0U;
 static uint32_t traj_point_tick = 0U;
 static uint32_t traj_step_tick = 0U;
 static uint16_t traj_duration_ms = 0U;
-static uint8_t traj_start_angles[SERVO_CHANNEL_COUNT];
-static uint8_t traj_target_angles[SERVO_CHANNEL_COUNT];
+static float traj_start_angles[SERVO_CHANNEL_COUNT];
+static float traj_target_angles[SERVO_CHANNEL_COUNT];
+
+static TIM_HandleTypeDef htim3;
 /* USER CODE END 0 */
 
 TIM_HandleTypeDef htim1;
@@ -253,6 +275,18 @@ void HAL_TIM_Base_MspDeInit(TIM_HandleTypeDef* tim_baseHandle)
 }
 
 /* USER CODE BEGIN 1 */
+static uint32_t Servo_Lock(void)
+{
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  return primask;
+}
+
+static void Servo_Unlock(uint32_t primask)
+{
+  __set_PRIMASK(primask);
+}
+
 static uint16_t Servo_Crc16Update(uint16_t crc, uint8_t byte)
 {
   crc ^= (uint16_t)((uint16_t)byte << 8);
@@ -278,6 +312,226 @@ static uint16_t Servo_Crc16(const uint8_t *data, uint16_t length)
     crc = Servo_Crc16Update(crc, data[i]);
   }
   return crc;
+}
+
+static float Servo_MaxSpeedDps(const ServoState *servo)
+{
+  return 1000.0f / (float)servo->step_period_ms;
+}
+
+static float Servo_MaxAccelDps2(const ServoState *servo)
+{
+  return Servo_MaxSpeedDps(servo) / ((float)SERVO_ACCEL_TIME_MS * SERVO_TICK_DT_S);
+}
+
+static float Servo_MaxJerkDps3(const ServoState *servo)
+{
+  return Servo_MaxAccelDps2(servo) / ((float)SERVO_JERK_TIME_MS * SERVO_TICK_DT_S);
+}
+
+static uint8_t Servo_RoundAngle(float angle)
+{
+  if (angle <= 0.0f)
+  {
+    return 0U;
+  }
+  if (angle >= (float)SERVO_MAX_ANGLE_DEG)
+  {
+    return (uint8_t)SERVO_MAX_ANGLE_DEG;
+  }
+  return (uint8_t)(angle + 0.5f);
+}
+
+static float Servo_ClampAngle(float angle)
+{
+  if (angle < 0.0f)
+  {
+    return 0.0f;
+  }
+  if (angle > (float)SERVO_MAX_ANGLE_DEG)
+  {
+    return (float)SERVO_MAX_ANGLE_DEG;
+  }
+  return angle;
+}
+
+static uint16_t Servo_RawAngleToPulse(float raw_deg)
+{
+  float pulse;
+
+  raw_deg = Servo_ClampAngle(raw_deg);
+  pulse = (float)SERVO_MIN_PULSE_US +
+          (raw_deg * (float)(SERVO_MAX_PULSE_US - SERVO_MIN_PULSE_US)) /
+              (float)SERVO_MAX_ANGLE_DEG;
+  return (uint16_t)(pulse + 0.5f);
+}
+
+static void Servo_ApplyPulse(uint8_t servo_index)
+{
+  uint16_t pulse = Servo_RawAngleToPulse(servos[servo_index].pos);
+
+  if (pulse != servos[servo_index].pulse_us)
+  {
+    servos[servo_index].pulse_us = pulse;
+    __HAL_TIM_SET_COMPARE(&htim1, servo_channels[servo_index], pulse);
+  }
+}
+
+static void Servo_ForcePulse(uint8_t servo_index)
+{
+  uint16_t pulse = Servo_RawAngleToPulse(servos[servo_index].pos);
+
+  servos[servo_index].pulse_us = pulse;
+  __HAL_TIM_SET_COMPARE(&htim1, servo_channels[servo_index], pulse);
+}
+
+static void Servo_ResetProfile(ServoState *servo)
+{
+  servo->prof_active = 0U;
+  servo->prof_t = 0.0f;
+  servo->prof_T = 0.0f;
+  servo->vel = 0.0f;
+  servo->acc = 0.0f;
+}
+
+/* Build a quintic (C2 continuous, jerk-limited) trajectory from the current
+ * position/velocity/acceleration to the target at rest. This is the S-curve
+ * reference generator; the servo position is evaluated from the polynomial
+ * every 1 ms by the timer interrupt. */
+static void Servo_PlanProfile(ServoState *servo)
+{
+  float p0 = servo->pos;
+  float v0 = servo->vel;
+  float a0 = servo->acc;
+  float delta = (float)servo->target - p0;
+  float dist = fabsf(delta);
+  float vmax = Servo_MaxSpeedDps(servo);
+  float amax = Servo_MaxAccelDps2(servo);
+  float jmax = Servo_MaxJerkDps3(servo);
+  float tv;
+  float ta;
+  float tj;
+  float tv0;
+  float ta0;
+  float T;
+  float T2;
+  float T3;
+
+  if ((dist <= SERVO_POS_EPS_DEG) && (fabsf(v0) <= SERVO_VEL_EPS_DPS) &&
+      (fabsf(a0) <= SERVO_ACC_EPS_DPS2))
+  {
+    servo->pos = (float)servo->target;
+    servo->current = servo->target;
+    Servo_ResetProfile(servo);
+    return;
+  }
+
+  /* Lower bounds on duration for a rest-to-rest quintic profile:
+   * max |v| = 1.875 D/T, max |a| = 5.7735 D/T^2, max |j| = 60 D/T^3. */
+  tv = (1.875f * dist) / vmax;
+  ta = sqrtf((5.7735f * dist) / amax);
+  tj = cbrtf((60.0f * dist) / jmax);
+  /* Extra time to unwind existing velocity/acceleration when retargeting. */
+  tv0 = 2.0f * fabsf(v0) / amax;
+  ta0 = 2.0f * fabsf(a0) / jmax;
+
+  T = SERVO_MIN_PROFILE_S;
+  if (tv > T) { T = tv; }
+  if (ta > T) { T = ta; }
+  if (tj > T) { T = tj; }
+  if (tv0 > T) { T = tv0; }
+  if (ta0 > T) { T = ta0; }
+  /* Small margin for the motion occurring while retargeting. */
+  T *= 1.05f;
+
+  T2 = T * T;
+  T3 = T2 * T;
+  servo->prof_c[0] = p0;
+  servo->prof_c[1] = v0;
+  servo->prof_c[2] = 0.5f * a0;
+  servo->prof_c[3] = (20.0f * delta - 12.0f * v0 * T - 3.0f * a0 * T2) / (2.0f * T3);
+  servo->prof_c[4] = (-30.0f * delta + 16.0f * v0 * T + 3.0f * a0 * T2) / (2.0f * T2 * T2);
+  servo->prof_c[5] = (12.0f * delta - 6.0f * v0 * T - a0 * T2) / (2.0f * T2 * T3);
+  servo->prof_t = 0.0f;
+  servo->prof_T = T;
+  servo->prof_active = 1U;
+}
+
+/* Smoothly decelerate to zero velocity using the jerk-limited profile limits.
+ * Used by the command-timeout handler so a lost link does not jerk the servos. */
+static void Servo_UpdateStop(ServoState *servo, uint8_t servo_index)
+{
+  float amax = Servo_MaxAccelDps2(servo);
+  float jmax = Servo_MaxJerkDps3(servo);
+  float v = servo->vel;
+  float dir;
+  float a_des;
+  float da;
+  float da_max;
+
+  if ((fabsf(v) <= SERVO_VEL_EPS_DPS) && (fabsf(servo->acc) <= SERVO_ACC_EPS_DPS2))
+  {
+    servo->current = Servo_RoundAngle(servo->pos);
+    servo->pos = (float)servo->current;
+    servo->target = servo->current;
+    Servo_ResetProfile(servo);
+    servo->stop_requested = 0U;
+    servo->move_active = 0U;
+    Servo_ApplyPulse(servo_index);
+    return;
+  }
+
+  dir = (v >= 0.0f) ? 1.0f : -1.0f;
+  a_des = -dir * amax;
+  da = a_des - servo->acc;
+  da_max = jmax * SERVO_TICK_DT_S;
+  if (da > da_max) { da = da_max; }
+  else if (da < -da_max) { da = -da_max; }
+  servo->acc += da;
+  if (servo->acc > amax) { servo->acc = amax; }
+  else if (servo->acc < -amax) { servo->acc = -amax; }
+
+  servo->vel += servo->acc * SERVO_TICK_DT_S;
+  if (((v > 0.0f) && (servo->vel < 0.0f)) || ((v < 0.0f) && (servo->vel > 0.0f)))
+  {
+    servo->vel = 0.0f;
+  }
+  servo->pos = Servo_ClampAngle(servo->pos + servo->vel * SERVO_TICK_DT_S);
+  servo->current = Servo_RoundAngle(servo->pos);
+  servo->target = servo->current;
+  Servo_ApplyPulse(servo_index);
+}
+
+static void Servo_EvalProfile(ServoState *servo, uint8_t servo_index)
+{
+  float *c = servo->prof_c;
+  float t = servo->prof_t + SERVO_TICK_DT_S;
+  float pos;
+  float vel;
+  float acc;
+
+  if (t >= servo->prof_T)
+  {
+    servo->pos = (float)servo->target;
+    servo->current = servo->target;
+    Servo_ResetProfile(servo);
+    servo->move_active = 0U;
+    Servo_ApplyPulse(servo_index);
+    return;
+  }
+
+  servo->prof_t = t;
+  pos = ((((c[5] * t + c[4]) * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0];
+  vel = ((((5.0f * c[5] * t + 4.0f * c[4]) * t + 3.0f * c[3]) * t +
+          2.0f * c[2]) * t) + c[1];
+  acc = (((20.0f * c[5] * t + 12.0f * c[4]) * t + 6.0f * c[3]) * t) +
+        2.0f * c[2];
+
+  servo->pos = Servo_ClampAngle(pos);
+  servo->vel = vel;
+  servo->acc = acc;
+  servo->current = Servo_RoundAngle(servo->pos);
+  Servo_ApplyPulse(servo_index);
 }
 
 static void Servo_SetDefaultCalibration(void)
@@ -371,27 +625,6 @@ static uint8_t Servo_LoadCalibration(void)
   return 1U;
 }
 
-static void Servo_WriteAngle(uint8_t servo_index, uint8_t angle_deg)
-{
-  uint32_t pulse_us;
-
-  if (angle_deg > SERVO_MAX_ANGLE_DEG)
-  {
-    angle_deg = (uint8_t)SERVO_MAX_ANGLE_DEG;
-  }
-
-  pulse_us = SERVO_MIN_PULSE_US +
-             ((uint32_t)angle_deg * (SERVO_MAX_PULSE_US - SERVO_MIN_PULSE_US)) / SERVO_MAX_ANGLE_DEG;
-
-  __HAL_TIM_SET_COMPARE(&htim1, servo_channels[servo_index], pulse_us);
-}
-
-static void Servo_SetRawTarget(uint8_t servo_index, uint8_t raw_angle)
-{
-  servos[servo_index].move_start = servos[servo_index].current;
-  servos[servo_index].target = raw_angle;
-}
-
 static void Servo_ResetTrajectoryState(void)
 {
   traj_head = 0U;
@@ -404,42 +637,6 @@ static void Servo_ResetTrajectoryState(void)
 }
 
 static uint8_t Servo_LogicalToRaw(uint8_t servo_index, uint8_t logical_deg);
-
-static uint16_t Servo_EffectivePeriodMs(const ServoState *servo)
-{
-  uint32_t elapsed = (servo->current >= servo->move_start)
-                         ? (uint32_t)(servo->current - servo->move_start)
-                         : (uint32_t)(servo->move_start - servo->current);
-  uint32_t remaining = (servo->target >= servo->current)
-                           ? (uint32_t)(servo->target - servo->current)
-                           : (uint32_t)(servo->current - servo->target);
-  uint32_t accel = (uint32_t)SERVO_ACCEL_DEG;
-  uint32_t slow = (uint32_t)SERVO_ACCEL_SLOW_FACTOR;
-  uint32_t factor_accel;
-  uint32_t factor_decel;
-  uint32_t factor;
-
-  if (elapsed >= accel)
-  {
-    factor_accel = 1U;
-  }
-  else
-  {
-    factor_accel = slow - ((elapsed * (slow - 1U)) / accel);
-  }
-
-  if (remaining >= accel)
-  {
-    factor_decel = 1U;
-  }
-  else
-  {
-    factor_decel = slow - ((remaining * (slow - 1U)) / accel);
-  }
-
-  factor = (factor_accel > factor_decel) ? factor_accel : factor_decel;
-  return (uint16_t)((uint32_t)servo->step_period_ms * factor);
-}
 
 static uint8_t Servo_UserToRaw(uint8_t servo_index, uint8_t angle_deg)
 {
@@ -529,18 +726,422 @@ static uint8_t Servo_RawToLogical(uint8_t servo_index, uint8_t raw_deg)
   }
 }
 
+static void Servo_SetRawTargetInternal(uint8_t servo_index, uint8_t raw_angle)
+{
+  ServoState *servo = &servos[servo_index];
+
+  if (raw_angle > SERVO_MAX_ANGLE_DEG)
+  {
+    raw_angle = (uint8_t)SERVO_MAX_ANGLE_DEG;
+  }
+
+  servo->stop_requested = 0U;
+  servo->target = raw_angle;
+
+  if (servo->move_active != 0U)
+  {
+    if (fabsf(servo->pos - (float)raw_angle) <= SERVO_POS_EPS_DEG)
+    {
+      if (fabsf(servo->vel) > SERVO_VEL_EPS_DPS)
+      {
+        servo->prof_active = 0U;
+        servo->stop_requested = 1U;
+      }
+      else
+      {
+        servo->current = raw_angle;
+        servo->pos = (float)raw_angle;
+        Servo_ResetProfile(servo);
+        servo->move_active = 0U;
+      }
+    }
+    else
+    {
+      Servo_PlanProfile(servo);
+    }
+  }
+}
+
+static void Servo_TrajectoryStartPoint(uint32_t now)
+{
+  ServoTrajectoryPoint *point = &traj_points[traj_head];
+
+  traj_duration_ms = (point->duration_ms == 0U) ? 1U : point->duration_ms;
+  traj_point_tick = now;
+  traj_step_tick = now;
+  for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+  {
+    traj_start_angles[i] = servos[i].pos;
+    traj_target_angles[i] = (float)point->raw_angles[i];
+    servos[i].target = point->raw_angles[i];
+    servos[i].prof_active = 0U;
+    servos[i].move_active = 0U;
+    servos[i].stop_requested = 0U;
+    servos[i].vel = 0.0f;
+    servos[i].acc = 0.0f;
+  }
+}
+
+static void Servo_UpdateTrajectory(uint32_t now)
+{
+  uint32_t elapsed = (uint32_t)(now - traj_point_tick);
+
+  if ((elapsed >= (uint32_t)traj_duration_ms) || (traj_duration_ms == 0U))
+  {
+    for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+    {
+      servos[i].pos = (float)traj_target_angles[i];
+      servos[i].current = traj_points[traj_head].raw_angles[i];
+      servos[i].vel = 0.0f;
+      servos[i].acc = 0.0f;
+      Servo_ApplyPulse((uint8_t)i);
+    }
+    traj_head = (uint8_t)((traj_head + 1U) % SERVO_TRAJECTORY_MAX_POINTS);
+    if (traj_count > 0U)
+    {
+      traj_count--;
+    }
+    if (traj_count == 0U)
+    {
+      traj_running = 0U;
+      for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+      {
+        servos[i].target = servos[i].current;
+      }
+    }
+    else
+    {
+      Servo_TrajectoryStartPoint(now);
+    }
+  }
+  else if ((uint32_t)(now - traj_step_tick) >= SERVO_TRAJECTORY_TICK_MS)
+  {
+    float t = (float)elapsed / (float)traj_duration_ms;
+    float s;
+
+    if (t > 1.0f)
+    {
+      t = 1.0f;
+    }
+    /* Quintic ease: zero velocity and acceleration at both ends. */
+    s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+    for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+    {
+      float angle = traj_start_angles[i] +
+                    ((traj_target_angles[i] - traj_start_angles[i]) * s);
+      servos[i].pos = Servo_ClampAngle(angle);
+      servos[i].current = Servo_RoundAngle(servos[i].pos);
+      Servo_ApplyPulse((uint8_t)i);
+    }
+    traj_step_tick = now;
+  }
+}
+
+static void Servo_UpdateNormalMotion(void)
+{
+  uint32_t active = 0U;
+
+  for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+  {
+    if (servos[i].move_active != 0U)
+    {
+      active++;
+    }
+  }
+
+  for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+  {
+    ServoState *servo = &servos[i];
+
+    if ((servo->move_active == 0U) &&
+        (fabsf(servo->pos - (float)servo->target) > SERVO_POS_EPS_DEG) &&
+        (servo->stop_requested == 0U))
+    {
+      if (active < (uint32_t)max_active_channels)
+      {
+        servo->move_active = 1U;
+        active++;
+        Servo_PlanProfile(servo);
+      }
+    }
+
+    if (servo->move_active != 0U)
+    {
+      if (servo->stop_requested != 0U)
+      {
+        Servo_UpdateStop(servo, (uint8_t)i);
+      }
+      else if (servo->prof_active == 0U)
+      {
+        if (fabsf(servo->pos - (float)servo->target) <= SERVO_POS_EPS_DEG)
+        {
+          servo->pos = (float)servo->target;
+          servo->current = servo->target;
+          Servo_ResetProfile(servo);
+          servo->move_active = 0U;
+          Servo_ApplyPulse((uint8_t)i);
+        }
+        else
+        {
+          Servo_PlanProfile(servo);
+        }
+      }
+      else
+      {
+        Servo_EvalProfile(servo, (uint8_t)i);
+      }
+    }
+  }
+}
+
+static void Servo_FinishSelfTest(uint32_t now)
+{
+  self_test_running = 0U;
+  self_test_settling = 0U;
+  self_test_stepper_stage = 0U;
+  if (link_seen != 0U)
+  {
+    last_link_tick = now;
+  }
+}
+
+static void Servo_UpdateSelfTest(uint32_t now)
+{
+  if (self_test_running == 0U)
+  {
+    return;
+  }
+
+  /* After all four servo channels, exercise the stepper: move away from the
+   * zero position and back, then release the coils. */
+  if (self_test_stepper_stage != 0U)
+  {
+    uint8_t busy = 0U;
+    uint8_t enabled = 0U;
+    int32_t pos_steps = 0;
+    int32_t target_steps = 0;
+
+    Stepper_GetStatus(&busy, &enabled, &pos_steps, &target_steps);
+    if (busy == 0U)
+    {
+      if ((self_test_stepper_stage == 1U) &&
+          (pos_steps == (int32_t)STEPPER_SELF_TEST_HALF_STEPS))
+      {
+        self_test_stepper_stage = 2U;
+        (void)Stepper_MoveTo(0);
+      }
+      else if ((self_test_stepper_stage == 2U) && (pos_steps == 0))
+      {
+        Stepper_Stop();
+        Servo_FinishSelfTest(now);
+      }
+    }
+    return;
+  }
+
+  ServoState *servo = &servos[self_test_servo];
+
+  if (self_test_settling == 0U)
+  {
+    if ((servo->pos == (float)servo->target) && (servo->vel == 0.0f) &&
+        (servo->acc == 0.0f) && (servo->prof_active == 0U))
+    {
+      self_test_settling = 1U;
+      self_test_deadline = now + SERVO_SELF_TEST_SETTLE_MS;
+    }
+  }
+  else if ((int32_t)(now - self_test_deadline) >= 0)
+  {
+    self_test_settling = 0U;
+
+    if (self_test_stage < 2U)
+    {
+      self_test_stage++;
+    }
+    else
+    {
+      self_test_stage = 0U;
+      if (self_test_servo == 0U)
+      {
+        self_test_stepper_stage = 1U;
+        if (Stepper_MoveTo((int32_t)STEPPER_SELF_TEST_HALF_STEPS) == 0U)
+        {
+          Stepper_Stop();
+          Servo_FinishSelfTest(now);
+        }
+        return;
+      }
+      self_test_servo--;
+    }
+
+    Servo_SetRawTargetInternal(self_test_servo,
+                               Servo_SelfTestAngle(self_test_servo, self_test_stage));
+  }
+}
+
+static void Servo_EmergencyStopInternal(uint8_t from_watchdog)
+{
+  self_test_running = 0U;
+  self_test_settling = 0U;
+  self_test_stepper_stage = 0U;
+  emergency_stop_active = 1U;
+  pwm_disabled = 1U;
+  if (from_watchdog != 0U)
+  {
+    watchdog_tripped = 1U;
+  }
+  Stepper_EmergencyStop();
+  Servo_ResetTrajectoryState();
+
+  for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+  {
+    servos[i].current = Servo_RoundAngle(servos[i].pos);
+    servos[i].target = servos[i].current;
+    servos[i].pos = (float)servos[i].current;
+    servos[i].move_active = 0U;
+    servos[i].stop_requested = 0U;
+    Servo_ResetProfile(&servos[i]);
+    servos[i].pulse_us = 0U;
+    __HAL_TIM_SET_COMPARE(&htim1, servo_channels[i], 0U);
+  }
+}
+
+static void Servo_CheckLinkState(uint32_t now)
+{
+  uint32_t elapsed;
+
+  if ((link_seen == 0U) || (self_test_running != 0U))
+  {
+    return;
+  }
+
+  elapsed = (uint32_t)(now - last_link_tick);
+
+  if ((command_timeout_ms != 0U) && (elapsed >= (uint32_t)command_timeout_ms))
+  {
+    if (link_timeout_fault == 0U)
+    {
+      link_timeout_fault = 1U;
+      Stepper_LinkTimeoutStop();
+      if (traj_running != 0U)
+      {
+        Servo_ResetTrajectoryState();
+      }
+      for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
+      {
+        ServoState *servo = &servos[i];
+
+        if ((fabsf(servo->vel) > SERVO_VEL_EPS_DPS) ||
+            (fabsf(servo->pos - (float)servo->target) > SERVO_POS_EPS_DEG))
+        {
+          servo->prof_active = 0U;
+          servo->stop_requested = 1U;
+          servo->move_active = 1U;
+        }
+        else
+        {
+          servo->current = Servo_RoundAngle(servo->pos);
+          servo->pos = (float)servo->current;
+          servo->target = servo->current;
+        }
+      }
+    }
+  }
+
+  if ((watchdog_timeout_ms != 0U) && (elapsed >= (uint32_t)watchdog_timeout_ms))
+  {
+    if (emergency_stop_active == 0U)
+    {
+      link_timeout_fault = 1U;
+      Servo_EmergencyStopInternal(1U);
+    }
+  }
+}
+
+static void Servo_Tick1ms(void)
+{
+  uint32_t now = ++servo_tick_ms;
+
+  Stepper_Tick1ms();
+  Servo_CheckLinkState(now);
+
+  if ((emergency_stop_active == 0U) && (pwm_disabled == 0U))
+  {
+    if (traj_running != 0U)
+    {
+      Servo_UpdateTrajectory(now);
+    }
+    else
+    {
+      Servo_UpdateNormalMotion();
+    }
+  }
+
+  Servo_UpdateSelfTest(now);
+}
+
+static void Servo_InitTickTimer(void)
+{
+  uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
+  uint32_t timer_clk = ((RCC->CFGR & RCC_CFGR_PPRE1) == RCC_CFGR_PPRE1_DIV1)
+                           ? pclk1
+                           : (pclk1 * 2U);
+
+  __HAL_RCC_TIM3_CLK_ENABLE();
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = (uint16_t)((timer_clk / 1000000U) - 1U);
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 999U;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.RepetitionCounter = 0U;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  HAL_NVIC_SetPriority(TIM3_IRQn, 4U, 0U);
+  HAL_NVIC_EnableIRQ(TIM3_IRQn);
+
+  if (HAL_TIM_Base_Start_IT(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief  TIM3 update interrupt at 1 kHz: runs the motion planner, S-curve
+  *         generator, trajectory playback, link watchdog and self-test.
+  */
+void TIM3_IRQHandler(void)
+{
+  if ((__HAL_TIM_GET_FLAG(&htim3, TIM_FLAG_UPDATE) != RESET) &&
+      (__HAL_TIM_GET_IT_SOURCE(&htim3, TIM_IT_UPDATE) != RESET))
+  {
+    __HAL_TIM_CLEAR_IT(&htim3, TIM_IT_UPDATE);
+    Servo_Tick1ms();
+  }
+}
+
 /**
   * @brief  Configure TIM1 CH1..CH4 (PA8..PA11) as 50 Hz PWM for SG90 servos.
-  *         TIM1 clock = APB2 = 16 MHz (HSI, APB2 prescaler = 1):
-  *         PSC = 15 -> 1 MHz (1 us/tick), ARR = 19999 -> 20 ms period.
+  *         TIM1 is clocked from APB2 (96 MHz with APB2 prescaler = 1, or
+  *         2x PCLK2 when the APB2 prescaler is not 1). The prescaler is
+  *         derived from the actual clock so the timer always ticks at 1 MHz
+  *         (1 us/tick), ARR = 19999 -> 20 ms period.
+  *         Also starts the 1 kHz TIM3 motion scheduler.
   *         Call after MX_TIM1_Init().
   */
 void Servo_Init(void)
 {
   TIM_OC_InitTypeDef sConfigOC = {0};
+  uint32_t pclk2 = HAL_RCC_GetPCLK2Freq();
+  uint32_t timer_clk = ((RCC->CFGR & RCC_CFGR_PPRE2) == RCC_CFGR_PPRE2_DIV1)
+                           ? pclk2
+                           : (pclk2 * 2U);
 
   htim1.Instance = TIM1;
-  htim1.Init.Prescaler = 15;
+  htim1.Init.Prescaler = (uint16_t)((timer_clk / 1000000U) - 1U);
   htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim1.Init.Period = (1000000U / SERVO_PWM_FREQ_HZ) - 1U;
   htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
@@ -552,7 +1153,7 @@ void Servo_Init(void)
   }
 
   sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  /* Start with no pulses; positions are applied by Servo_Task(). */
+  /* Start with no pulses; positions are applied by the 1 ms motion task. */
   sConfigOC.Pulse = 0;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
@@ -597,6 +1198,7 @@ void Servo_Init(void)
   for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
   {
     servos[i].step_period_ms = (uint16_t)SERVO_DEFAULT_STEP_PERIOD_MS;
+    servos[i].pulse_us = 0U;
   }
 
   if (Servo_LoadCalibration() != 0U)
@@ -613,21 +1215,29 @@ void Servo_Init(void)
   {
     servos[i].current = servos[i].center_angle;
     servos[i].target = servos[i].center_angle;
-    servos[i].move_start = servos[i].center_angle;
+    servos[i].pos = (float)servos[i].center_angle;
+    servos[i].move_active = 0U;
+    servos[i].stop_requested = 0U;
+    Servo_ResetProfile(&servos[i]);
   }
 
-  active_servo = -1;
-  next_servo_check = 0U;
-  last_step_tick = HAL_GetTick();
+  servo_tick_ms = 0U;
+  max_active_channels = SERVO_DEFAULT_MAX_ACTIVE_CHANNELS;
+  command_timeout_ms = SERVO_LINK_TIMEOUT_MS;
+  watchdog_timeout_ms = SERVO_WATCHDOG_TIMEOUT_MS;
+  watchdog_tripped = 0U;
   self_test_running = 0U;
   self_test_settling = 0U;
+  self_test_stepper_stage = 0U;
   emergency_stop_active = 0U;
   pwm_disabled = 0U;
   calibration_mode = 0U;
   link_seen = 0U;
-  last_link_tick = HAL_GetTick();
+  last_link_tick = 0U;
   link_timeout_fault = 0U;
   Servo_ResetTrajectoryState();
+
+  Servo_InitTickTimer();
 }
 
 /**
@@ -637,66 +1247,157 @@ void Servo_Init(void)
   */
 void Servo_StartSelfTest(void)
 {
+  uint32_t primask = Servo_Lock();
+
   for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
   {
     servos[i].current = servos[i].center_angle;
     servos[i].target = servos[i].center_angle;
-    servos[i].move_start = servos[i].center_angle;
+    servos[i].pos = (float)servos[i].center_angle;
+    servos[i].move_active = 0U;
+    servos[i].stop_requested = 0U;
+    Servo_ResetProfile(&servos[i]);
   }
-  active_servo = -1;
-  next_servo_check = 0U;
-  last_step_tick = HAL_GetTick();
   calibration_mode = 0U;
+  Stepper_Stop();
+  (void)Stepper_SetZero();
 
   self_test_running = 1U;
   self_test_servo = (uint8_t)(SERVO_CHANNEL_COUNT - 1U);
   self_test_stage = 0U;
   self_test_settling = 0U;
+  self_test_stepper_stage = 0U;
   link_seen = 0U;
   link_timeout_fault = 0U;
   Servo_ResetTrajectoryState();
-  Servo_SetRawTarget(self_test_servo, Servo_SelfTestAngle(self_test_servo, 0U));
+  Servo_SetRawTargetInternal(self_test_servo, Servo_SelfTestAngle(self_test_servo, 0U));
+  Servo_Unlock(primask);
 }
 
 /**
-  * @brief  Report valid protocol activity from the host (resets link timeout).
+  * @brief  Report valid protocol activity from the host (resets link watchdog).
   */
 void Servo_LinkActivity(void)
 {
+  uint32_t primask = Servo_Lock();
+
   link_seen = 1U;
-  last_link_tick = HAL_GetTick();
+  last_link_tick = servo_tick_ms;
+  if ((watchdog_tripped == 0U) && (emergency_stop_active == 0U))
+  {
+    link_timeout_fault = 0U;
+  }
+  Servo_Unlock(primask);
 }
 
 uint8_t Servo_IsSelfTestRunning(void)
 {
-  return self_test_running;
+  uint32_t primask = Servo_Lock();
+  uint8_t value = self_test_running;
+  Servo_Unlock(primask);
+  return value;
 }
 
 uint8_t Servo_IsEmergencyStopped(void)
 {
-  return emergency_stop_active;
+  uint32_t primask = Servo_Lock();
+  uint8_t value = emergency_stop_active;
+  Servo_Unlock(primask);
+  return value;
 }
 
 uint8_t Servo_IsCalibrationMode(void)
 {
-  return calibration_mode;
+  uint32_t primask = Servo_Lock();
+  uint8_t value = calibration_mode;
+  Servo_Unlock(primask);
+  return value;
 }
 
 void Servo_SetCalibrationMode(uint8_t enable)
 {
+  uint32_t primask = Servo_Lock();
+
   calibration_mode = (enable != 0U) ? 1U : 0U;
-  active_servo = -1;
   link_timeout_fault = 0U;
   Servo_ResetTrajectoryState();
   for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
   {
-    servos[i].target = servos[i].current;
-    servos[i].move_start = servos[i].current;
+    ServoState *servo = &servos[i];
+    uint8_t angle = Servo_RoundAngle(servo->pos);
+
+    servo->current = angle;
+    servo->target = angle;
+    servo->pos = (float)angle;
+    servo->move_active = 0U;
+    servo->stop_requested = 0U;
+    Servo_ResetProfile(servo);
+    if (pwm_disabled == 0U)
+    {
+      Servo_ForcePulse((uint8_t)i);
+    }
   }
+  Servo_Unlock(primask);
+}
+
+uint8_t Servo_SetTimeouts(uint16_t command_timeout, uint16_t watchdog_timeout)
+{
+  uint32_t primask;
+
+  if (((command_timeout != 0U) && (command_timeout < SERVO_MIN_TIMEOUT_MS)) ||
+      ((watchdog_timeout != 0U) && (watchdog_timeout < SERVO_MIN_TIMEOUT_MS)))
+  {
+    return 0U;
+  }
+
+  primask = Servo_Lock();
+  command_timeout_ms = command_timeout;
+  watchdog_timeout_ms = watchdog_timeout;
+  Servo_Unlock(primask);
+  return 1U;
+}
+
+void Servo_GetTimeouts(uint16_t *command_timeout, uint16_t *watchdog_timeout)
+{
+  uint32_t primask = Servo_Lock();
+
+  if (command_timeout != NULL)
+  {
+    *command_timeout = command_timeout_ms;
+  }
+  if (watchdog_timeout != NULL)
+  {
+    *watchdog_timeout = watchdog_timeout_ms;
+  }
+  Servo_Unlock(primask);
+}
+
+uint8_t Servo_SetMaxActiveChannels(uint8_t max_channels)
+{
+  uint32_t primask;
+
+  if ((max_channels < 1U) || (max_channels > SERVO_CHANNEL_COUNT))
+  {
+    return 0U;
+  }
+
+  primask = Servo_Lock();
+  max_active_channels = max_channels;
+  Servo_Unlock(primask);
+  return 1U;
+}
+
+uint8_t Servo_GetMaxActiveChannels(void)
+{
+  uint32_t primask = Servo_Lock();
+  uint8_t value = max_active_channels;
+  Servo_Unlock(primask);
+  return value;
 }
 
 uint8_t Servo_GetStatusFlags(void)
 {
+  uint32_t primask = Servo_Lock();
   uint8_t flags = 0U;
 
   if (self_test_running != 0U)
@@ -723,21 +1424,29 @@ uint8_t Servo_GetStatusFlags(void)
   {
     flags |= SERVO_FLAG_CALIBRATION_MODE;
   }
+  if (watchdog_tripped != 0U)
+  {
+    flags |= SERVO_FLAG_WATCHDOG_TIMEOUT;
+  }
+  Servo_Unlock(primask);
   return flags;
 }
 
 uint8_t Servo_SetTargetAngle(uint8_t servo_index, uint8_t angle_deg)
 {
   uint8_t raw_angle;
+  uint32_t primask;
 
   if ((servo_index >= SERVO_CHANNEL_COUNT) ||
       (angle_deg > SERVO_MAX_ANGLE_DEG) ||
       (emergency_stop_active != 0U) ||
-      (pwm_disabled != 0U))
+      (pwm_disabled != 0U) ||
+      (watchdog_tripped != 0U))
   {
     return 0U;
   }
 
+  primask = Servo_Lock();
   if (calibration_mode != 0U)
   {
     /* Calibration mode: full raw 0..180 scale, bypassing calibration limits. */
@@ -749,39 +1458,58 @@ uint8_t Servo_SetTargetAngle(uint8_t servo_index, uint8_t angle_deg)
     raw_angle = Servo_LogicalToRaw(servo_index, angle_deg);
   }
 
-  Servo_SetRawTarget(servo_index, raw_angle);
+  Servo_SetRawTargetInternal(servo_index, raw_angle);
   link_timeout_fault = 0U;
+  Servo_Unlock(primask);
   return 1U;
 }
 
 uint8_t Servo_GetTargetAngle(uint8_t servo_index)
 {
+  uint8_t value;
+
   if (servo_index >= SERVO_CHANNEL_COUNT)
   {
     return 0U;
   }
+  uint32_t primask = Servo_Lock();
   if (calibration_mode != 0U)
   {
-    return servos[servo_index].target;
+    value = servos[servo_index].target;
   }
-  return Servo_RawToLogical(servo_index, servos[servo_index].target);
+  else
+  {
+    value = Servo_RawToLogical(servo_index, servos[servo_index].target);
+  }
+  Servo_Unlock(primask);
+  return value;
 }
 
 uint8_t Servo_GetCurrentAngle(uint8_t servo_index)
 {
+  uint8_t value;
+
   if (servo_index >= SERVO_CHANNEL_COUNT)
   {
     return 0U;
   }
+  uint32_t primask = Servo_Lock();
   if (calibration_mode != 0U)
   {
-    return servos[servo_index].current;
+    value = servos[servo_index].current;
   }
-  return Servo_RawToLogical(servo_index, servos[servo_index].current);
+  else
+  {
+    value = Servo_RawToLogical(servo_index, servos[servo_index].current);
+  }
+  Servo_Unlock(primask);
+  return value;
 }
 
 uint8_t Servo_SetSpeed(uint8_t servo_index, uint16_t step_period_ms)
 {
+  uint32_t primask;
+
   if ((servo_index >= SERVO_CHANNEL_COUNT) ||
       (step_period_ms < SERVO_MIN_STEP_PERIOD_MS) ||
       (step_period_ms > SERVO_MAX_STEP_PERIOD_MS))
@@ -789,73 +1517,94 @@ uint8_t Servo_SetSpeed(uint8_t servo_index, uint16_t step_period_ms)
     return 0U;
   }
 
+  primask = Servo_Lock();
   servos[servo_index].step_period_ms = step_period_ms;
+  if ((servos[servo_index].move_active != 0U) &&
+      (servos[servo_index].prof_active != 0U))
+  {
+    Servo_PlanProfile(&servos[servo_index]);
+  }
+  Servo_Unlock(primask);
   return 1U;
 }
 
 uint16_t Servo_GetSpeed(uint8_t servo_index)
 {
+  uint16_t value;
+
   if (servo_index >= SERVO_CHANNEL_COUNT)
   {
     return 0U;
   }
-  return servos[servo_index].step_period_ms;
+  uint32_t primask = Servo_Lock();
+  value = servos[servo_index].step_period_ms;
+  Servo_Unlock(primask);
+  return value;
 }
 
 void Servo_Stop(void)
 {
+  uint32_t primask = Servo_Lock();
+
   self_test_running = 0U;
   self_test_settling = 0U;
-  active_servo = -1;
+  self_test_stepper_stage = 0U;
   link_timeout_fault = 0U;
+  Stepper_Stop();
   Servo_ResetTrajectoryState();
 
   for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
   {
-    servos[i].target = servos[i].current;
-    servos[i].move_start = servos[i].current;
+    ServoState *servo = &servos[i];
+    uint8_t angle = Servo_RoundAngle(servo->pos);
+
+    servo->current = angle;
+    servo->target = angle;
+    servo->pos = (float)angle;
+    servo->move_active = 0U;
+    servo->stop_requested = 0U;
+    Servo_ResetProfile(servo);
     if (pwm_disabled == 0U)
     {
-      Servo_WriteAngle((uint8_t)i, servos[i].current);
+      Servo_ForcePulse((uint8_t)i);
     }
   }
+  Servo_Unlock(primask);
 }
 
 void Servo_EmergencyStop(void)
 {
-  self_test_running = 0U;
-  self_test_settling = 0U;
-  active_servo = -1;
-  link_timeout_fault = 0U;
-  emergency_stop_active = 1U;
-  pwm_disabled = 1U;
-  Servo_ResetTrajectoryState();
+  uint32_t primask = Servo_Lock();
 
-  for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
-  {
-    servos[i].target = servos[i].current;
-    servos[i].move_start = servos[i].current;
-    __HAL_TIM_SET_COMPARE(&htim1, servo_channels[i], 0U);
-  }
+  link_timeout_fault = 0U;
+  Servo_EmergencyStopInternal(0U);
+  Servo_Unlock(primask);
 }
 
 void Servo_ClearEmergencyStop(void)
 {
+  uint32_t primask = Servo_Lock();
+
   if ((emergency_stop_active != 0U) || (pwm_disabled != 0U))
   {
     emergency_stop_active = 0U;
     pwm_disabled = 0U;
-    active_servo = -1;
+    watchdog_tripped = 0U;
     link_timeout_fault = 0U;
+    Stepper_ClearEmergencyStop();
     Servo_ResetTrajectoryState();
 
     for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
     {
       servos[i].target = servos[i].current;
-      servos[i].move_start = servos[i].current;
-      Servo_WriteAngle((uint8_t)i, servos[i].current);
+      servos[i].pos = (float)servos[i].current;
+      servos[i].move_active = 0U;
+      servos[i].stop_requested = 0U;
+      Servo_ResetProfile(&servos[i]);
+      Servo_ForcePulse((uint8_t)i);
     }
   }
+  Servo_Unlock(primask);
 }
 
 uint8_t Servo_SetCalibration(uint8_t servo_index,
@@ -863,6 +1612,8 @@ uint8_t Servo_SetCalibration(uint8_t servo_index,
                              uint8_t max_deg,
                              uint8_t center_deg)
 {
+  uint32_t primask;
+
   if ((servo_index >= SERVO_CHANNEL_COUNT) ||
       (max_deg > SERVO_MAX_ANGLE_DEG) ||
       (min_deg > center_deg) ||
@@ -871,44 +1622,68 @@ uint8_t Servo_SetCalibration(uint8_t servo_index,
     return 0U;
   }
 
-  servos[servo_index].min_angle = min_deg;
-  servos[servo_index].max_angle = max_deg;
-  servos[servo_index].center_angle = center_deg;
+  primask = Servo_Lock();
+  ServoState *servo = &servos[servo_index];
 
-  if (servos[servo_index].current < min_deg)
+  servo->min_angle = min_deg;
+  servo->max_angle = max_deg;
+  servo->center_angle = center_deg;
+
+  if (servo->pos < (float)min_deg)
   {
-    servos[servo_index].current = min_deg;
+    servo->pos = (float)min_deg;
+    servo->prof_active = 0U;
+    servo->move_active = 0U;
+    servo->stop_requested = 0U;
+    servo->vel = 0.0f;
+    servo->acc = 0.0f;
   }
-  if (servos[servo_index].current > max_deg)
+  else if (servo->pos > (float)max_deg)
   {
-    servos[servo_index].current = max_deg;
+    servo->pos = (float)max_deg;
+    servo->prof_active = 0U;
+    servo->move_active = 0U;
+    servo->stop_requested = 0U;
+    servo->vel = 0.0f;
+    servo->acc = 0.0f;
   }
-  if (servos[servo_index].target < min_deg)
+
+  if (servo->target < min_deg)
   {
-    servos[servo_index].target = min_deg;
+    servo->target = min_deg;
   }
-  if (servos[servo_index].target > max_deg)
+  else if (servo->target > max_deg)
   {
-    servos[servo_index].target = max_deg;
+    servo->target = max_deg;
   }
-  servos[servo_index].move_start = servos[servo_index].current;
+  servo->current = Servo_RoundAngle(servo->pos);
+
+  if ((servo->move_active != 0U) && (servo->stop_requested == 0U))
+  {
+    Servo_PlanProfile(servo);
+  }
 
   if (pwm_disabled == 0U)
   {
-    Servo_WriteAngle(servo_index, servos[servo_index].current);
+    Servo_ForcePulse(servo_index);
   }
+  Servo_Unlock(primask);
   return 1U;
 }
 
 void Servo_ResetCalibration(uint8_t servo_index)
 {
+  uint32_t primask;
+
   if (servo_index >= SERVO_CHANNEL_COUNT)
   {
     return;
   }
+  primask = Servo_Lock();
   servos[servo_index].min_angle = (uint8_t)SERVO_DEFAULT_MIN_ANGLE_DEG;
   servos[servo_index].max_angle = (uint8_t)SERVO_DEFAULT_MAX_ANGLE_DEG;
   servos[servo_index].center_angle = (uint8_t)SERVO_DEFAULT_CENTER_ANGLE_DEG;
+  Servo_Unlock(primask);
 }
 
 uint8_t Servo_GetCalibration(uint8_t servo_index,
@@ -916,15 +1691,19 @@ uint8_t Servo_GetCalibration(uint8_t servo_index,
                              uint8_t *max_deg,
                              uint8_t *center_deg)
 {
+  uint32_t primask;
+
   if ((servo_index >= SERVO_CHANNEL_COUNT) ||
       (min_deg == NULL) || (max_deg == NULL) || (center_deg == NULL))
   {
     return 0U;
   }
 
+  primask = Servo_Lock();
   *min_deg = servos[servo_index].min_angle;
   *max_deg = servos[servo_index].max_angle;
   *center_deg = servos[servo_index].center_angle;
+  Servo_Unlock(primask);
   return 1U;
 }
 
@@ -935,10 +1714,12 @@ uint8_t Servo_SaveCalibration(void)
   FLASH_EraseInitTypeDef erase = {0};
   uint32_t sector_error = 0U;
   uint8_t ok = 1U;
+  uint32_t primask;
 
   memset(&blob, 0, sizeof(blob));
   blob.magic = SERVO_CAL_MAGIC;
   blob.version = SERVO_CAL_VERSION;
+  primask = Servo_Lock();
   for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
   {
     blob.entries[i][0] = servos[i].min_angle;
@@ -950,6 +1731,7 @@ uint8_t Servo_SaveCalibration(void)
     blob.entries[i][6] = 0U;
     blob.entries[i][7] = 0U;
   }
+  Servo_Unlock(primask);
   blob.crc = Servo_Crc16((const uint8_t *)blob.entries, (uint16_t)sizeof(blob.entries));
   memcpy(words, &blob, sizeof(blob));
 
@@ -1003,27 +1785,12 @@ uint8_t Servo_SaveCalibration(void)
   return ok;
 }
 
-static void Servo_TrajectoryStartPoint(uint32_t now)
-{
-  ServoTrajectoryPoint *point = &traj_points[traj_head];
-
-  traj_duration_ms = (point->duration_ms == 0U) ? 1U : point->duration_ms;
-  traj_point_tick = now;
-  traj_step_tick = now;
-  for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
-  {
-    traj_start_angles[i] = servos[i].current;
-    traj_target_angles[i] = point->raw_angles[i];
-    servos[i].move_start = servos[i].current;
-    servos[i].target = point->raw_angles[i];
-  }
-}
-
 uint8_t Servo_AppendTrajectoryPoint(uint16_t duration_ms,
                                     const uint8_t logical_angles[SERVO_CHANNEL_COUNT])
 {
   ServoTrajectoryPoint *point;
   uint32_t i;
+  uint32_t primask;
 
   if ((logical_angles == NULL) || (traj_running != 0U) ||
       (traj_count >= SERVO_TRAJECTORY_MAX_POINTS))
@@ -1038,6 +1805,7 @@ uint8_t Servo_AppendTrajectoryPoint(uint16_t duration_ms,
     }
   }
 
+  primask = Servo_Lock();
   point = &traj_points[traj_tail];
   point->duration_ms = duration_ms;
   for (i = 0U; i < SERVO_CHANNEL_COUNT; i++)
@@ -1047,212 +1815,60 @@ uint8_t Servo_AppendTrajectoryPoint(uint16_t duration_ms,
 
   traj_tail = (uint8_t)((traj_tail + 1U) % SERVO_TRAJECTORY_MAX_POINTS);
   traj_count++;
+  Servo_Unlock(primask);
   return 1U;
 }
 
 uint8_t Servo_StartTrajectory(void)
 {
+  uint32_t primask = Servo_Lock();
+
   if ((traj_running != 0U) || (traj_count == 0U) ||
       (self_test_running != 0U) || (emergency_stop_active != 0U) ||
       (pwm_disabled != 0U))
   {
+    Servo_Unlock(primask);
     return 0U;
   }
 
-  active_servo = -1;
   traj_running = 1U;
   link_timeout_fault = 0U;
-  Servo_TrajectoryStartPoint(HAL_GetTick());
+  Servo_TrajectoryStartPoint(servo_tick_ms);
+  Servo_Unlock(primask);
   return 1U;
 }
 
 uint8_t Servo_ClearTrajectory(void)
 {
+  uint32_t primask = Servo_Lock();
+
   Servo_ResetTrajectoryState();
-  active_servo = -1;
   for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
   {
-    servos[i].target = servos[i].current;
-    servos[i].move_start = servos[i].current;
+    ServoState *servo = &servos[i];
+    uint8_t angle = Servo_RoundAngle(servo->pos);
+
+    servo->current = angle;
+    servo->target = angle;
+    servo->pos = (float)angle;
+    servo->move_active = 0U;
+    servo->stop_requested = 0U;
+    Servo_ResetProfile(servo);
+    if (pwm_disabled == 0U)
+    {
+      Servo_ForcePulse((uint8_t)i);
+    }
   }
+  Servo_Unlock(primask);
   return 1U;
 }
 
 uint8_t Servo_IsTrajectoryRunning(void)
 {
-  return traj_running;
-}
-
-/**
-  * @brief  Non-blocking servo task. Moves at most one servo per step by
-  *         1 degree with acceleration/deceleration, plays trajectory points,
-  *         handles link timeout and advances the startup self-test.
-  *         Call continuously from the main loop.
-  */
-void Servo_Task(void)
-{
-  uint32_t now = HAL_GetTick();
-
-  if ((link_seen != 0U) && (self_test_running == 0U) &&
-      ((uint32_t)(now - last_link_tick) >= SERVO_LINK_TIMEOUT_MS))
-  {
-    active_servo = -1;
-    Servo_ResetTrajectoryState();
-    for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
-    {
-      servos[i].target = servos[i].current;
-      servos[i].move_start = servos[i].current;
-    }
-    link_timeout_fault = 1U;
-  }
-
-  if ((emergency_stop_active == 0U) && (pwm_disabled == 0U))
-  {
-    if (traj_running != 0U)
-    {
-      uint32_t elapsed = (uint32_t)(now - traj_point_tick);
-
-      if ((elapsed >= traj_duration_ms) || (traj_duration_ms == 0U))
-      {
-        for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
-        {
-          servos[i].current = traj_target_angles[i];
-          Servo_WriteAngle((uint8_t)i, servos[i].current);
-        }
-
-        traj_head = (uint8_t)((traj_head + 1U) % SERVO_TRAJECTORY_MAX_POINTS);
-        if (traj_count > 0U)
-        {
-          traj_count--;
-        }
-        if (traj_count == 0U)
-        {
-          traj_running = 0U;
-          for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
-          {
-            servos[i].target = servos[i].current;
-            servos[i].move_start = servos[i].current;
-          }
-        }
-        else
-        {
-          Servo_TrajectoryStartPoint(now);
-        }
-      }
-      else if ((uint32_t)(now - traj_step_tick) >= SERVO_TRAJECTORY_TICK_MS)
-      {
-        for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
-        {
-          int32_t start = (int32_t)traj_start_angles[i];
-          int32_t delta = (int32_t)traj_target_angles[i] - start;
-          int32_t value = start + ((delta * (int32_t)elapsed) / (int32_t)traj_duration_ms);
-          uint8_t angle;
-
-          if (value < 0)
-          {
-            value = 0;
-          }
-          else if (value > (int32_t)SERVO_MAX_ANGLE_DEG)
-          {
-            value = (int32_t)SERVO_MAX_ANGLE_DEG;
-          }
-          angle = (uint8_t)value;
-          if (angle != servos[i].current)
-          {
-            servos[i].current = angle;
-            Servo_WriteAngle((uint8_t)i, angle);
-          }
-        }
-        traj_step_tick = now;
-      }
-    }
-
-    /* Advance at most one active servo by one degree per step period. */
-    if (traj_running == 0U)
-    {
-      if (active_servo < 0)
-      {
-        for (uint32_t i = 0U; i < SERVO_CHANNEL_COUNT; i++)
-        {
-          uint8_t index = (uint8_t)((next_servo_check + i) % SERVO_CHANNEL_COUNT);
-          if (servos[index].current != servos[index].target)
-          {
-            active_servo = (int8_t)index;
-            next_servo_check = (uint8_t)((index + 1U) % SERVO_CHANNEL_COUNT);
-            break;
-          }
-        }
-      }
-
-      if (active_servo >= 0)
-      {
-        ServoState *servo = &servos[active_servo];
-
-        if (servo->current == servo->target)
-        {
-          active_servo = -1;
-        }
-        else if ((uint32_t)(now - last_step_tick) >= Servo_EffectivePeriodMs(servo))
-        {
-          if (servo->current < servo->target)
-          {
-            servo->current++;
-          }
-          else
-          {
-            servo->current--;
-          }
-          Servo_WriteAngle((uint8_t)active_servo, servo->current);
-          last_step_tick = now;
-
-          if (servo->current == servo->target)
-          {
-            active_servo = -1;
-          }
-        }
-      }
-    }
-  }
-
-  /* Advance the startup self-test sequence. */
-  if (self_test_running != 0U)
-  {
-    ServoState *servo = &servos[self_test_servo];
-
-    if (self_test_settling == 0U)
-    {
-      if (servo->current == servo->target)
-      {
-        self_test_settling = 1U;
-        self_test_deadline = now + SERVO_SELF_TEST_SETTLE_MS;
-      }
-    }
-    else if ((int32_t)(now - self_test_deadline) >= 0)
-    {
-      self_test_settling = 0U;
-
-      if (self_test_stage < 2U)
-      {
-        self_test_stage++;
-      }
-      else
-      {
-        self_test_stage = 0U;
-        if (self_test_servo == 0U)
-        {
-          self_test_running = 0U;
-          if (link_seen != 0U)
-          {
-            last_link_tick = now;
-          }
-          return;
-        }
-        self_test_servo--;
-      }
-
-      Servo_SetRawTarget(self_test_servo, Servo_SelfTestAngle(self_test_servo, self_test_stage));
-    }
-  }
+  uint32_t primask = Servo_Lock();
+  uint8_t value = traj_running;
+  Servo_Unlock(primask);
+  return value;
 }
 /* USER CODE END 1 */
 

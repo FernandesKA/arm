@@ -52,16 +52,24 @@ extern TIM_HandleTypeDef htim1;
 #define SERVO_MAX_STEP_PERIOD_MS        1000U
 #define SERVO_SELF_TEST_SETTLE_MS       100U
 
-/* Smooth acceleration/deceleration: ramp over this many degrees. */
-#define SERVO_ACCEL_DEG                 15U
-#define SERVO_ACCEL_SLOW_FACTOR         4U
+/* Jerk-limited S-curve motion profile (quintic trajectory).
+ * Time to ramp speed 0 -> max, and time to ramp acceleration 0 -> max. */
+#define SERVO_ACCEL_TIME_MS             150U
+#define SERVO_JERK_TIME_MS              50U
 
-/* Trajectory playback queue. */
+/* Trajectory playback queue (quintic ease between points). */
 #define SERVO_TRAJECTORY_MAX_POINTS     16U
 #define SERVO_TRAJECTORY_TICK_MS        10U
 
-/* If no valid command arrives within this time, motion is stopped and held. */
+/* Command timeout: if no valid command arrives, motion is smoothly stopped. */
 #define SERVO_LINK_TIMEOUT_MS           3000U
+/* Hard communication watchdog: disables PWM (e-stop) if still silent.
+ * 0 disables the hard stage. Must be >= SERVO_MIN_TIMEOUT_MS or 0. */
+#define SERVO_WATCHDOG_TIMEOUT_MS       10000U
+#define SERVO_MIN_TIMEOUT_MS            100U
+
+/* Maximum number of channels moving simultaneously (current/load limiting). */
+#define SERVO_DEFAULT_MAX_ACTIVE_CHANNELS 1U
 
 /* GET_STATUS flags */
 #define SERVO_FLAG_SELF_TEST_RUNNING     0x01U
@@ -70,6 +78,7 @@ extern TIM_HandleTypeDef htim1;
 #define SERVO_FLAG_PWM_DISABLED          0x08U
 #define SERVO_FLAG_CALIBRATION_DEFAULT   0x10U
 #define SERVO_FLAG_CALIBRATION_MODE      0x20U
+#define SERVO_FLAG_WATCHDOG_TIMEOUT      0x40U
 /* USER CODE END Private defines */
 
 void MX_TIM1_Init(void);
@@ -79,7 +88,6 @@ void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
 /* USER CODE BEGIN Prototypes */
 void Servo_Init(void);
 void Servo_StartSelfTest(void);
-void Servo_Task(void);
 void Servo_LinkActivity(void);
 
 uint8_t Servo_IsSelfTestRunning(void);
@@ -87,6 +95,11 @@ uint8_t Servo_IsEmergencyStopped(void);
 uint8_t Servo_IsCalibrationMode(void);
 uint8_t Servo_GetStatusFlags(void);
 void Servo_SetCalibrationMode(uint8_t enable);
+
+uint8_t Servo_SetTimeouts(uint16_t command_timeout_ms, uint16_t watchdog_timeout_ms);
+void Servo_GetTimeouts(uint16_t *command_timeout_ms, uint16_t *watchdog_timeout_ms);
+uint8_t Servo_SetMaxActiveChannels(uint8_t max_channels);
+uint8_t Servo_GetMaxActiveChannels(void);
 
 uint8_t Servo_SetTargetAngle(uint8_t servo_index, uint8_t angle_deg);
 uint8_t Servo_GetTargetAngle(uint8_t servo_index);

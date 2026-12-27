@@ -59,9 +59,51 @@ extern "C" {
  *   0x12 TRAJ_CLEAR       payload []                                -> 0x92 [status]
  *   0x13 SET_TELEMETRY    payload [interval_lo, interval_hi]        -> 0x93 [status]
  *   0x14 SAVE_CONFIG      payload []                                -> 0x94 [status]
+ *   0x15 SET_WATCHDOG     payload [cmd_lo, cmd_hi, wd_lo, wd_hi]    -> 0x95 [status]
+ *   0x16 GET_WATCHDOG     payload []                                -> 0x96 [status,
+ *                                                                           cmd_lo, cmd_hi,
+ *                                                                           wd_lo, wd_hi]
+ *   0x17 SET_LOAD_LIMIT   payload [max_active_channels 1..4]        -> 0x97 [status]
+ *   0x18 GET_LOAD_LIMIT   payload []                                -> 0x98 [status,
+ *                                                                           max_active_channels]
+ *   0x19 STEPPER_TARGET   payload [pos int32 LE, half-steps]        -> 0x99 [status]
+ *   0x1A STEPPER_GET_STATUS payload []                              -> 0x9A [status,
+ *                                                                           busy, enabled,
+ *                                                                           pos int32 LE,
+ *                                                                           target int32 LE,
+ *                                                                           period_ms u16 LE]
+ *   0x1B STEPPER_SET_SPEED payload [period_ms u16 LE]               -> 0x9B [status]
+ *   0x1C STEPPER_STOP     payload []                                -> 0x9C [status]
+ *   0x1D STEPPER_ENABLE   payload [enable 0/1]                      -> 0x9D [status]
+ *   0x1E STEPPER_SET_ZERO payload []                                -> 0x9E [status]
+ *   0x1F STEPPER_TARGET_DEG payload [angle int32 LE, milli-deg]     -> 0x9F [status]
+ *   0x20 STEPPER_GET_ANGLE  payload []                              -> 0xA0 [status,
+ *                                                                           pos int32 LE, mdeg,
+ *                                                                           target int32 LE, mdeg,
+ *                                                                           steps_per_rev u16 LE]
  *
- * SET_SPEED period_ms is milliseconds per 1 degree; normal motion uses a
- * trapezoidal speed ramp (SERVO_ACCEL_DEG / SERVO_ACCEL_SLOW_FACTOR).
+ * Stepper angle commands use milli-degrees on the wire (90 deg = 90000) and
+ * convert to half-steps with STEPPER_HALF_STEPS_PER_REV. STEPPER_SET_ZERO
+ * defines the current mechanical position as 0 deg (calibration of zero);
+ * because the motor has no absolute encoder the reference is set at power-up
+ * and must be calibrated again after a reboot if absolute angle is needed.
+ *
+ * Stepper (ULN2003AN + 4-phase 5-wire motor, e.g. 28BYJ-48):
+ *   PA0..PA3 = IN1..IN4. Position is in half-steps relative to the zero
+ *   point at power-up (or STEPPER_SET_ZERO); 4096 half-steps = one output
+ *   shaft revolution for 28BYJ-48. STEPPER_STOP/ENABLE(0) releases coils;
+ *   at the target the coils stay energized to hold position until released.
+ *   The stepper is stopped and released on command timeout and e-stop.
+ *
+ * SET_SPEED period_ms is milliseconds per 1 degree; motion uses a
+ * jerk-limited S-curve profile (SERVO_ACCEL_TIME_MS / SERVO_JERK_TIME_MS).
+ *
+ * SET_WATCHDOG: command_timeout_ms = time without valid frames before motion
+ * is smoothly stopped (0 disables); watchdog_timeout_ms = time before hard
+ * e-stop / PWM disable (0 disables). Non-zero values must be >= 100 ms.
+ *
+ * SET_LOAD_LIMIT: limits how many channels may move simultaneously (current
+ * and power-rail load limiting); 1..4.
  *
  * Normal mode: logical 0..180 is scaled onto calibrated [min, center, max]
  * (0 -> min, 90 -> center, 180 -> max).
@@ -89,6 +131,7 @@ extern "C" {
  *   0x08 PWM disabled
  *   0x10 calibration loaded from defaults (Flash invalid/empty)
  *   0x20 calibration mode active (raw 0..180)
+ *   0x40 communication watchdog tripped (hard e-stop)
  */
 
 #define PROTO_SYNC0             0xAAU
@@ -97,7 +140,7 @@ extern "C" {
 #define PROTO_RESPONSE_FLAG     0x80U
 #define PROTOCOL_VERSION        2U
 #define FW_VERSION_MAJOR        0U
-#define FW_VERSION_MINOR        3U
+#define FW_VERSION_MINOR        6U
 #define FW_VERSION_PATCH        0U
 
 #define PROTO_CMD_SET_TARGET        0x01U
@@ -120,6 +163,18 @@ extern "C" {
 #define PROTO_CMD_TRAJ_CLEAR        0x12U
 #define PROTO_CMD_SET_TELEMETRY     0x13U
 #define PROTO_CMD_SAVE_CONFIG       0x14U
+#define PROTO_CMD_SET_WATCHDOG      0x15U
+#define PROTO_CMD_GET_WATCHDOG      0x16U
+#define PROTO_CMD_SET_LOAD_LIMIT    0x17U
+#define PROTO_CMD_GET_LOAD_LIMIT    0x18U
+#define PROTO_CMD_STEPPER_TARGET    0x19U
+#define PROTO_CMD_STEPPER_GET_STATUS 0x1AU
+#define PROTO_CMD_STEPPER_SET_SPEED 0x1BU
+#define PROTO_CMD_STEPPER_STOP      0x1CU
+#define PROTO_CMD_STEPPER_ENABLE    0x1DU
+#define PROTO_CMD_STEPPER_SET_ZERO  0x1EU
+#define PROTO_CMD_STEPPER_TARGET_DEG 0x1FU
+#define PROTO_CMD_STEPPER_GET_ANGLE 0x20U
 
 #define PROTO_STATUS_OK                 0x00U
 #define PROTO_STATUS_INVALID_CMD        0x01U
