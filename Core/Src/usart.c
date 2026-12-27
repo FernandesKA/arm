@@ -36,6 +36,8 @@ static volatile uint16_t uart_tx_head = 0U;
 static volatile uint16_t uart_tx_tail = 0U;
 static volatile uint8_t uart_tx_busy = 0U;
 static uint8_t uart_tx_byte = 0U;
+static volatile uint16_t uart_rx_overflow_count = 0U;
+static volatile uint16_t uart_tx_drop_count = 0U;
 /* USER CODE END 0 */
 
 UART_HandleTypeDef huart1;
@@ -200,6 +202,15 @@ void Uart_Write(const uint8_t *data, uint16_t length)
     uint16_t next = (uint16_t)((uart_tx_head + 1U) & UART_TX_RING_MASK);
     if (next == uart_tx_tail)
     {
+      uint16_t dropped = (uint16_t)(length - i);
+      if ((uint32_t)uart_tx_drop_count + dropped > 0xFFFFU)
+      {
+        uart_tx_drop_count = 0xFFFFU;
+      }
+      else
+      {
+        uart_tx_drop_count = (uint16_t)(uart_tx_drop_count + dropped);
+      }
       break;
     }
     uart_tx_ring[uart_tx_head] = data[i];
@@ -209,6 +220,18 @@ void Uart_Write(const uint8_t *data, uint16_t length)
   __disable_irq();
   Uart_TryStartTx();
   __enable_irq();
+}
+
+void Uart_GetCounters(uint16_t *rx_overflow, uint16_t *tx_dropped)
+{
+  if (rx_overflow != NULL)
+  {
+    *rx_overflow = uart_rx_overflow_count;
+  }
+  if (tx_dropped != NULL)
+  {
+    *tx_dropped = uart_tx_drop_count;
+  }
 }
 
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
@@ -230,6 +253,10 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     {
       uart_rx_ring[uart_rx_head] = uart_rx_byte;
       uart_rx_head = next;
+    }
+    else if (uart_rx_overflow_count < 0xFFFFU)
+    {
+      uart_rx_overflow_count++;
     }
     (void)HAL_UART_Receive_IT(&huart1, &uart_rx_byte, 1U);
   }

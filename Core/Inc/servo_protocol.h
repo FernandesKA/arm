@@ -81,6 +81,32 @@ extern "C" {
  *                                                                           pos int32 LE, mdeg,
  *                                                                           target int32 LE, mdeg,
  *                                                                           steps_per_rev u16 LE]
+ *   0x21 GET_DIAG         payload []                                -> 0xA1 [status,
+ *                                                                           reset_cause,
+ *                                                                           crc_errors u16,
+ *                                                                           rx_overflow u16,
+ *                                                                           tx_dropped u16,
+ *                                                                           link_timeouts u16,
+ *                                                                           watchdog_trips u16,
+ *                                                                           estop_count u16]
+ *
+ *   0x22 STEPPER_SET_LIMITS payload [min_mdeg i32, max_mdeg i32]    -> 0xA2 [status]
+ *   0x23 STEPPER_SET_STEPS_PER_REV payload [steps_per_rev u16]      -> 0xA3 [status]
+ *   0x24 STEPPER_SET_RESTORE payload [enable 0/1]                   -> 0xA4 [status]
+ *   0x25 STEPPER_GET_CONFIG payload []                             -> 0xA5 [status,
+ *                                                                           steps_per_rev u16,
+ *                                                                           min_mdeg i32,
+ *                                                                           max_mdeg i32,
+ *                                                                           restore 0/1]
+ *
+ * GET_DIAG reset_cause bits: 0x01 IWDG, 0x02 WWDG, 0x04 software,
+ * 0x08 power-on, 0x10 pin reset, 0x20 brown-out. Counters saturate at 65535.
+ *
+ * Stepper limits are in milli-degrees (inclusive, within +/-360000000 mdeg).
+ * Targets outside the limits are rejected with INVALID_ANGLE. Restore
+ * position: if enabled and SAVE_CONFIG is issued, the current half-step
+ * position is stored and restored at power-up (valid only if the shaft is not
+ * moved while unpowered).
  *
  * Stepper angle commands use milli-degrees on the wire (90 deg = 90000) and
  * convert to half-steps with STEPPER_HALF_STEPS_PER_REV. STEPPER_SET_ZERO
@@ -140,7 +166,7 @@ extern "C" {
 #define PROTO_RESPONSE_FLAG     0x80U
 #define PROTOCOL_VERSION        2U
 #define FW_VERSION_MAJOR        0U
-#define FW_VERSION_MINOR        6U
+#define FW_VERSION_MINOR        8U
 #define FW_VERSION_PATCH        0U
 
 #define PROTO_CMD_SET_TARGET        0x01U
@@ -175,6 +201,11 @@ extern "C" {
 #define PROTO_CMD_STEPPER_SET_ZERO  0x1EU
 #define PROTO_CMD_STEPPER_TARGET_DEG 0x1FU
 #define PROTO_CMD_STEPPER_GET_ANGLE 0x20U
+#define PROTO_CMD_GET_DIAG          0x21U
+#define PROTO_CMD_STEPPER_SET_LIMITS 0x22U
+#define PROTO_CMD_STEPPER_SET_STEPS_PER_REV 0x23U
+#define PROTO_CMD_STEPPER_SET_RESTORE 0x24U
+#define PROTO_CMD_STEPPER_GET_CONFIG 0x25U
 
 #define PROTO_STATUS_OK                 0x00U
 #define PROTO_STATUS_INVALID_CMD        0x01U

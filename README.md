@@ -15,9 +15,20 @@
   отключением ШИМ (e-stop).
 - Ограничение числа одновременно движущихся каналов (нагрузка/ток).
 - Шаговый двигатель через ULN2003AN: полушаговый режим, неблокирующее
-  позиционирование в полушагах, регулировка скорости.
+  позиционирование в полушагах/градусах, регулировка скорости и разгон/торможение
+  (время разгона `STEPPER_ACCEL_TIME_MS = 120 мс`).
 - Калибровка каждого сервоканала (min/center/max) с сохранением во Flash
-  (сектор 7, `0x08060000`), поддержка старых данных v1.
+  (сектор 7, `0x08060000`), поддержка старых данных v1/v2/v3. В blob v4
+  `SAVE_CONFIG` также сохраняет таймауты, лимит активных каналов, скорость
+  шаговика, лимиты, `steps_per_rev`, флаг восстановления позиции и саму позицию
+  шаговика.
+- Программные лимиты хода шаговика в градусах, настройка `steps_per_rev` и
+  опциональное сохранение/восстановление позиции шаговика после перезагрузки.
+- Диагностика (`GET_DIAG`): причина последнего сброса, счётчики CRC-ошибок,
+  переполнений RX/TX, command timeout, watchdog и e-stop.
+- Индикация на встроенном PC13 LED (active-low, Black Pill): 1 Гц heartbeat —
+  простой, постоянно горит — движение/траектория, 10 Гц — self-test, 2 Гц —
+  link timeout, 5 Гц — e-stop/watchdog.
 - Траектории: очередь до 16 точек, квинтическое сглаживание между точками.
 - Автоматический self-test при старте: сервы CH4 → CH1 через калиброванный
   диапазон, затем шаговик на 256 полушагов вперёд и обратно в 0 с последующим
@@ -105,6 +116,20 @@ PATH=/usr/bin:/bin cmake --build --preset Release    # build/Release/arm.elf
 Используйте именно пресеты Debug/Release; не переиспользуйте корневой `build/`,
 сконфигурированный под host-компилятор.
 
+## Тесты
+
+Host unit-тесты (не требуют STM32):
+
+```sh
+./tests/run_tests.sh
+```
+
+Скрипт компилирует `/usr/bin/cc` тест `tests/test_servo_logic.c` совместно с
+`Core/Src/servo_logic.c` (CRC16, калибровочное отображение углов, пересчёт
+градусы↔полушаги) и запускает Python-тесты `tests/test_proto.py` (сборка кадров,
+CRC, извлечение/валидация кадров протокола, парсер CLI). Сборка host-тестов идёт
+в `build/host-tests/`.
+
 ## Прошивка
 
 ```sh
@@ -123,12 +148,37 @@ python3 tools/servo_gui.py
 ```
 
 Возможности GUI: выбор порта и подключение, ползунки серв 0–180°, STOP/E-STOP/
-Clear E-STOP, статус и версия, скорость, телеметрия, калибровка (обычный режим и
+Clear E-STOP, статус, Diag (диагностика/причина сброса/счётчики) и версия,
+скорость, телеметрия, калибровка (обычный режим и
 wizard через Calibration mode), траектории, панель шаговика (Move в градусах и
 полушагах, Set 0° — калибровка нуля по текущему положению, Status, Stop/release,
 Enable/Disable, скорость мс/полушаг; статус показывает позицию и цель в градусах
 и полушагах). GUI раз в секунду отправляет keepalive `PING`, чтобы длительное
 движение не прерывалось command timeout.
+
+### CLI
+
+`tools/servo_cli.py` — консольный клиент протокола для скриптов и автоматизации
+(требует `pyserial`):
+
+```sh
+python3 tools/servo_cli.py -p /dev/ttyUSB0 ping
+python3 tools/servo_cli.py -p /dev/ttyUSB0 status
+python3 tools/servo_cli.py -p /dev/ttyUSB0 target 1 90
+python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-speed 5
+python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-zero
+python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-deg 90 --wait
+python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-angle
+python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-limits -90 90
+python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-steps-per-rev 4096
+python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-restore 1
+python3 tools/servo_cli.py -p /dev/ttyUSB0 stepper-config
+python3 tools/servo_cli.py -p /dev/ttyUSB0 diag
+python3 tools/servo_cli.py -p /dev/ttyUSB0 save
+```
+
+`--wait` у `stepper-deg`/`stepper-steps` опрашивает статус и поддерживает связь,
+пока шаговик не доедет до цели. Полный список команд: `python3 tools/servo_cli.py -h`.
 
 Калибровка нуля шаговика: подведите вал в нужное механическое положение и
 нажмите **Set 0°** (`STEPPER_SET_ZERO`) — текущая позиция станет 0°; команды в
@@ -190,6 +240,11 @@ CRC считается по `command, length, sequence, payload`. Ответ: `c
 | 0x1E | STEPPER_SET_ZERO | `[]` → `[status]` (текущая позиция = 0°, калибровка нуля) |
 | 0x1F | STEPPER_TARGET_DEG | `[angle int32 LE, миллиградусы]` (90° = 90000) → `[status]` |
 | 0x20 | STEPPER_GET_ANGLE | `[]` → `[status, pos i32 мград, target i32 мград, steps_per_rev u16]` |
+| 0x21 | GET_DIAG | `[]` → `[status, reset_cause, crc_err u16, rx_ovf u16, tx_drop u16, link_to u16, wd_trips u16, estops u16]` |
+| 0x22 | STEPPER_SET_LIMITS | `[min_mdeg i32, max_mdeg i32]` → `[status]` |
+| 0x23 | STEPPER_SET_STEPS_PER_REV | `[steps_per_rev u16]` → `[status]` |
+| 0x24 | STEPPER_SET_RESTORE | `[enable 0/1]` → `[status]` |
+| 0x25 | STEPPER_GET_CONFIG | `[]` → `[status, steps_per_rev u16, min_mdeg i32, max_mdeg i32, restore]` |
 
 ### Статусы
 
@@ -250,10 +305,13 @@ Core/Inc, Core/Src       CubeMX-сгенерированные файлы + по
                          S-кривая, калибровка/Flash, траектории, таймауты
   stepper.c / stepper.h  драйвер шаговика ULN2003AN (PA0–PA3)
   servo_protocol.c/.h    парсер/диспетчер бинарного протокола v2
+  servo_logic.c/.h       чистые функции: CRC16, отображение углов, градусы↔шаги
   usart.c                USART1 115200, ring-буферы RX/TX, прерывания
   gpio.c, stm32f4xx_it.c HAL MSP/IRQ (TIM3_IRQHandler в tim.c)
 Drivers/                 STM32F4 HAL/CMSIS
 tools/servo_gui.py       Tkinter GUI
+tools/servo_cli.py       CLI-клиент протокола
+tests/                   host unit-тесты и tests/run_tests.sh
 arm.ioc                  проект CubeMX (тактирование, пины, TIM1, USART1)
 CMakeLists.txt           корневой CMake (stepper.c и servo_protocol.c добавлены)
 ```
@@ -266,4 +324,4 @@ CMakeLists.txt           корневой CMake (stepper.c и servo_protocol.c �
 ## Версия
 
 - Протокол: v2
-- Прошивка: 0.6.0
+- Прошивка: 0.8.0

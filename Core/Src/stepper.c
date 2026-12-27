@@ -22,6 +22,7 @@
   */
 
 #include "stepper.h"
+#include "servo_logic.h"
 
 /* Half-step phase patterns: bit0 = IN1 (A) ... bit3 = IN4 (D). */
 static const uint8_t stepper_half_step_seq[8] = {
@@ -42,7 +43,12 @@ static const uint16_t stepper_pins[4] = {
 static int32_t stepper_pos = 0;
 static int32_t stepper_target = 0;
 static uint16_t stepper_step_period_ms = STEPPER_DEFAULT_STEP_PERIOD_MS;
-static uint16_t stepper_wait_ms = 0U;
+static uint16_t stepper_steps_per_rev = (uint16_t)STEPPER_HALF_STEPS_PER_REV;
+static int32_t stepper_min_mdeg = STEPPER_DEFAULT_MIN_MDEG;
+static int32_t stepper_max_mdeg = STEPPER_DEFAULT_MAX_MDEG;
+static uint8_t stepper_restore_position = 0U;
+static float stepper_vel_steps_ms = 0.0f;
+static float stepper_accum = 0.0f;
 static uint8_t stepper_phase = 0U;
 static volatile uint8_t stepper_busy = 0U;
 static volatile uint8_t stepper_enabled = 0U;
@@ -101,7 +107,12 @@ void Stepper_Init(void)
   stepper_pos = 0;
   stepper_target = 0;
   stepper_step_period_ms = STEPPER_DEFAULT_STEP_PERIOD_MS;
-  stepper_wait_ms = 0U;
+  stepper_steps_per_rev = (uint16_t)STEPPER_HALF_STEPS_PER_REV;
+  stepper_min_mdeg = STEPPER_DEFAULT_MIN_MDEG;
+  stepper_max_mdeg = STEPPER_DEFAULT_MAX_MDEG;
+  stepper_restore_position = 0U;
+  stepper_vel_steps_ms = 0.0f;
+  stepper_accum = 0.0f;
   stepper_phase = 0U;
   stepper_busy = 0U;
   stepper_enabled = 0U;
@@ -110,7 +121,14 @@ void Stepper_Init(void)
 
 void Stepper_Tick1ms(void)
 {
-  int32_t diff;
+  int32_t remaining;
+  int32_t dir;
+  float vmax;
+  float accel;
+  float v;
+  float abs_v;
+  int32_t abs_remaining;
+  float stop_steps;
 
   if ((stepper_busy == 0U) || (stepper_enabled == 0U) ||
       (stepper_emergency != 0U))
@@ -118,43 +136,95 @@ void Stepper_Tick1ms(void)
     return;
   }
 
-  if (stepper_wait_ms > 0U)
-  {
-    stepper_wait_ms--;
-    return;
-  }
-
-  diff = stepper_target - stepper_pos;
-  if (diff == 0)
+  remaining = stepper_target - stepper_pos;
+  if (remaining == 0)
   {
     stepper_busy = 0U;
+    stepper_vel_steps_ms = 0.0f;
+    stepper_accum = 0.0f;
     return;
   }
 
-  if (diff > 0)
+  dir = (remaining > 0) ? 1 : -1;
+  vmax = 1.0f / (float)stepper_step_period_ms;      /* steps per ms */
+  accel = vmax / (float)STEPPER_ACCEL_TIME_MS;       /* steps/ms per ms */
+  v = stepper_vel_steps_ms;
+
+  if ((v * (float)dir) < -1e-6f)
   {
-    stepper_phase = (uint8_t)((stepper_phase + 1U) & 7U);
-    stepper_pos++;
+    /* Moving away from the new target: brake to zero first. */
+    v += (float)dir * accel;
+    if ((v * (float)dir) > 0.0f)
+    {
+      v = 0.0f;
+    }
   }
   else
   {
+    abs_v = (v >= 0.0f) ? v : -v;
+    abs_remaining = (remaining > 0) ? remaining : -remaining;
+    stop_steps = (abs_v * abs_v) / (2.0f * accel);
+
+    if ((abs_v > 0.0f) && ((float)abs_remaining <= (stop_steps + 0.5f)))
+    {
+      v -= (float)dir * accel;
+      if ((v * (float)dir) < 0.0f)
+      {
+        v = 0.0f;
+      }
+    }
+    else if (abs_v < vmax)
+    {
+      v += (float)dir * accel;
+      if (v > vmax)
+      {
+        v = vmax;
+      }
+      else if (v < -vmax)
+      {
+        v = -vmax;
+      }
+    }
+    else
+    {
+      v = (float)dir * vmax;
+    }
+  }
+
+  stepper_vel_steps_ms = v;
+  stepper_accum += v;
+
+  if (stepper_accum >= 1.0f)
+  {
+    stepper_accum -= 1.0f;
+    stepper_phase = (uint8_t)((stepper_phase + 1U) & 7U);
+    stepper_pos++;
+    Stepper_ApplyPhase();
+  }
+  else if (stepper_accum <= -1.0f)
+  {
+    stepper_accum += 1.0f;
     stepper_phase = (uint8_t)((stepper_phase + 7U) & 7U);
     stepper_pos--;
+    Stepper_ApplyPhase();
   }
-  Stepper_ApplyPhase();
 
   if (stepper_pos == stepper_target)
   {
     stepper_busy = 0U;
+    stepper_vel_steps_ms = 0.0f;
+    stepper_accum = 0.0f;
   }
-  stepper_wait_ms = (uint16_t)(stepper_step_period_ms - 1U);
 }
 
 uint8_t Stepper_MoveTo(int32_t target_steps)
 {
   uint32_t primask = Stepper_Lock();
+  int32_t min_steps = Servo_LogicMilliDegToSteps(stepper_min_mdeg, stepper_steps_per_rev);
+  int32_t max_steps = Servo_LogicMilliDegToSteps(stepper_max_mdeg, stepper_steps_per_rev);
 
-  if (stepper_emergency != 0U)
+  if ((stepper_emergency != 0U) ||
+      (target_steps < min_steps) || (target_steps > max_steps))
   {
     Stepper_Unlock(primask);
     return 0U;
@@ -164,6 +234,8 @@ uint8_t Stepper_MoveTo(int32_t target_steps)
   if (target_steps == stepper_pos)
   {
     stepper_busy = 0U;
+    stepper_vel_steps_ms = 0.0f;
+    stepper_accum = 0.0f;
   }
   else
   {
@@ -173,39 +245,21 @@ uint8_t Stepper_MoveTo(int32_t target_steps)
       Stepper_ApplyPhase();
     }
     stepper_busy = 1U;
-    stepper_wait_ms = 0U;
   }
   Stepper_Unlock(primask);
   return 1U;
 }
 
-static int32_t Stepper_MilliDegToSteps(int32_t milli_deg)
-{
-  int64_t numerator = (int64_t)milli_deg * (int64_t)STEPPER_HALF_STEPS_PER_REV;
-  const int64_t half_den = (int64_t)(360000U / 2U);
-
-  if (numerator >= 0)
-  {
-    return (int32_t)((numerator + half_den) / 360000);
-  }
-  return (int32_t)((numerator - half_den) / 360000);
-}
-
-static int32_t Stepper_StepsToMilliDeg(int32_t steps)
-{
-  int64_t numerator = (int64_t)steps * 360000;
-  const int64_t half_den = (int64_t)(STEPPER_HALF_STEPS_PER_REV / 2U);
-
-  if (numerator >= 0)
-  {
-    return (int32_t)((numerator + half_den) / (int64_t)STEPPER_HALF_STEPS_PER_REV);
-  }
-  return (int32_t)((numerator - half_den) / (int64_t)STEPPER_HALF_STEPS_PER_REV);
-}
-
 uint8_t Stepper_MoveToMilliDeg(int32_t target_mdeg)
 {
-  return Stepper_MoveTo(Stepper_MilliDegToSteps(target_mdeg));
+  int32_t steps;
+
+  if ((target_mdeg < stepper_min_mdeg) || (target_mdeg > stepper_max_mdeg))
+  {
+    return 0U;
+  }
+  steps = Servo_LogicMilliDegToSteps(target_mdeg, stepper_steps_per_rev);
+  return Stepper_MoveTo(steps);
 }
 
 void Stepper_GetAngleMilliDeg(int32_t *pos_mdeg, int32_t *target_mdeg)
@@ -214,18 +268,113 @@ void Stepper_GetAngleMilliDeg(int32_t *pos_mdeg, int32_t *target_mdeg)
 
   if (pos_mdeg != NULL)
   {
-    *pos_mdeg = Stepper_StepsToMilliDeg(stepper_pos);
+    *pos_mdeg = Servo_LogicStepsToMilliDeg(stepper_pos, stepper_steps_per_rev);
   }
   if (target_mdeg != NULL)
   {
-    *target_mdeg = Stepper_StepsToMilliDeg(stepper_target);
+    *target_mdeg = Servo_LogicStepsToMilliDeg(stepper_target, stepper_steps_per_rev);
   }
   Stepper_Unlock(primask);
 }
 
 uint16_t Stepper_GetStepsPerRev(void)
 {
-  return (uint16_t)STEPPER_HALF_STEPS_PER_REV;
+  return stepper_steps_per_rev;
+}
+
+uint8_t Stepper_SetStepsPerRev(uint16_t steps_per_rev)
+{
+  uint32_t primask;
+
+  if (steps_per_rev == 0U)
+  {
+    return 0U;
+  }
+  primask = Stepper_Lock();
+  stepper_steps_per_rev = steps_per_rev;
+  Stepper_Unlock(primask);
+  return 1U;
+}
+
+uint8_t Stepper_SetLimits(int32_t min_mdeg, int32_t max_mdeg)
+{
+  uint32_t primask;
+
+  if ((min_mdeg < -STEPPER_MAX_LIMIT_MDEG) ||
+      (max_mdeg > STEPPER_MAX_LIMIT_MDEG) ||
+      (min_mdeg > max_mdeg))
+  {
+    return 0U;
+  }
+
+  primask = Stepper_Lock();
+  stepper_min_mdeg = min_mdeg;
+  stepper_max_mdeg = max_mdeg;
+  if ((stepper_busy != 0U) &&
+      ((stepper_target < Servo_LogicMilliDegToSteps(min_mdeg, stepper_steps_per_rev)) ||
+       (stepper_target > Servo_LogicMilliDegToSteps(max_mdeg, stepper_steps_per_rev))))
+  {
+    stepper_target = stepper_pos;
+    stepper_busy = 0U;
+    stepper_vel_steps_ms = 0.0f;
+    stepper_accum = 0.0f;
+  }
+  Stepper_Unlock(primask);
+  return 1U;
+}
+
+void Stepper_GetLimits(int32_t *min_mdeg, int32_t *max_mdeg)
+{
+  uint32_t primask = Stepper_Lock();
+
+  if (min_mdeg != NULL)
+  {
+    *min_mdeg = stepper_min_mdeg;
+  }
+  if (max_mdeg != NULL)
+  {
+    *max_mdeg = stepper_max_mdeg;
+  }
+  Stepper_Unlock(primask);
+}
+
+uint8_t Stepper_SetRestorePosition(uint8_t enable)
+{
+  uint32_t primask;
+
+  if (enable > 1U)
+  {
+    return 0U;
+  }
+  primask = Stepper_Lock();
+  stepper_restore_position = enable;
+  Stepper_Unlock(primask);
+  return 1U;
+}
+
+uint8_t Stepper_GetRestorePosition(void)
+{
+  return stepper_restore_position;
+}
+
+void Stepper_RestorePosition(int32_t pos_steps)
+{
+  uint32_t primask = Stepper_Lock();
+
+  stepper_pos = pos_steps;
+  stepper_target = pos_steps;
+  stepper_busy = 0U;
+  stepper_vel_steps_ms = 0.0f;
+  stepper_accum = 0.0f;
+  Stepper_Unlock(primask);
+}
+
+int32_t Stepper_GetPositionSteps(void)
+{
+  uint32_t primask = Stepper_Lock();
+  int32_t value = stepper_pos;
+  Stepper_Unlock(primask);
+  return value;
 }
 
 uint8_t Stepper_SetSpeed(uint16_t step_period_ms)
@@ -240,9 +389,16 @@ uint8_t Stepper_SetSpeed(uint16_t step_period_ms)
 
   primask = Stepper_Lock();
   stepper_step_period_ms = step_period_ms;
-  if (stepper_wait_ms >= step_period_ms)
   {
-    stepper_wait_ms = (uint16_t)(step_period_ms - 1U);
+    float vmax = 1.0f / (float)step_period_ms;
+    if (stepper_vel_steps_ms > vmax)
+    {
+      stepper_vel_steps_ms = vmax;
+    }
+    else if (stepper_vel_steps_ms < -vmax)
+    {
+      stepper_vel_steps_ms = -vmax;
+    }
   }
   Stepper_Unlock(primask);
   return 1U;
@@ -261,7 +417,8 @@ void Stepper_Stop(void)
   uint32_t primask = Stepper_Lock();
 
   stepper_busy = 0U;
-  stepper_wait_ms = 0U;
+  stepper_vel_steps_ms = 0.0f;
+  stepper_accum = 0.0f;
   stepper_enabled = 0U;
   stepper_target = stepper_pos;
   Stepper_AllOff();
@@ -275,7 +432,8 @@ uint8_t Stepper_SetEnabled(uint8_t enable)
   if (enable == 0U)
   {
     stepper_busy = 0U;
-    stepper_wait_ms = 0U;
+    stepper_vel_steps_ms = 0.0f;
+    stepper_accum = 0.0f;
     stepper_enabled = 0U;
     stepper_target = stepper_pos;
     Stepper_AllOff();
@@ -342,11 +500,17 @@ void Stepper_EmergencyStop(void)
 
   stepper_emergency = 1U;
   stepper_busy = 0U;
-  stepper_wait_ms = 0U;
+  stepper_vel_steps_ms = 0.0f;
+  stepper_accum = 0.0f;
   stepper_enabled = 0U;
   stepper_target = stepper_pos;
   Stepper_AllOff();
   Stepper_Unlock(primask);
+}
+
+uint8_t Stepper_IsBusy(void)
+{
+  return stepper_busy;
 }
 
 void Stepper_ClearEmergencyStop(void)

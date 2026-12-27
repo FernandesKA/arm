@@ -44,6 +44,7 @@ void MX_USART1_UART_Init(void);
 void Uart_StartReception(void);
 uint8_t Uart_ReadByte(uint8_t *byte);
 void Uart_Write(const uint8_t *data, uint16_t length);
+void Uart_GetCounters(uint16_t *rx_overflow, uint16_t *tx_dropped);
 /* USER CODE END Prototypes */
 
 #ifdef __cplusplus

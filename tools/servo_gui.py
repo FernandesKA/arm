@@ -62,6 +62,20 @@ CMD_STEPPER_ENABLE = 0x1D
 CMD_STEPPER_SET_ZERO = 0x1E
 CMD_STEPPER_TARGET_DEG = 0x1F
 CMD_STEPPER_GET_ANGLE = 0x20
+CMD_GET_DIAG = 0x21
+CMD_STEPPER_SET_LIMITS = 0x22
+CMD_STEPPER_SET_STEPS_PER_REV = 0x23
+CMD_STEPPER_SET_RESTORE = 0x24
+CMD_STEPPER_GET_CONFIG = 0x25
+
+RESET_CAUSE_TEXT = [
+    (0x01, "IWDG"),
+    (0x02, "WWDG"),
+    (0x04, "software"),
+    (0x08, "power-on"),
+    (0x10, "pin-reset"),
+    (0x20, "brown-out"),
+]
 
 STATUS_TEXT = {
     0x00: "OK",
@@ -128,7 +142,7 @@ class ServoGui:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("STM32 Servo Control")
-        self.root.geometry("1080x780")
+        self.root.geometry("1080x820")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.ser = None
@@ -166,6 +180,10 @@ class ServoGui:
         self.stepper_target_var = tk.StringVar(value="0")
         self.stepper_deg_var = tk.StringVar(value="90")
         self.stepper_speed_var = tk.StringVar(value="3")
+        self.stepper_min_deg_var = tk.StringVar(value="-360")
+        self.stepper_max_deg_var = tk.StringVar(value="360")
+        self.stepper_steps_per_rev_var = tk.StringVar(value="4096")
+        self.stepper_restore_var = tk.BooleanVar(value=False)
         self.stepper_status_var = tk.StringVar(value="Stepper: unknown")
         self.stepper_pos_mdeg = None
         self.stepper_target_mdeg = None
@@ -232,6 +250,7 @@ class ServoGui:
         ttk.Button(actions, text="E-STOP", command=self.send_emergency_stop).pack(side=tk.LEFT, padx=2)
         ttk.Button(actions, text="Clear E-STOP", command=self.send_clear_estop).pack(side=tk.LEFT, padx=2)
         ttk.Button(actions, text="Status", command=self.get_status).pack(side=tk.LEFT, padx=2)
+        ttk.Button(actions, text="Diag", command=self.get_diag).pack(side=tk.LEFT, padx=2)
         ttk.Button(actions, text="Clear log", command=self.clear_log).pack(side=tk.RIGHT, padx=2)
 
         advanced = ttk.LabelFrame(self.root, text="Speed, telemetry & calibration", padding=6)
@@ -318,6 +337,24 @@ class ServoGui:
         ttk.Label(stepper_row2, text="ms/half-step:").pack(side=tk.LEFT, padx=(12, 2))
         ttk.Entry(stepper_row2, textvariable=self.stepper_speed_var, width=5).pack(side=tk.LEFT, padx=(2, 4))
         ttk.Button(stepper_row2, text="Set speed", command=self.stepper_set_speed).pack(side=tk.LEFT, padx=2)
+
+        stepper_row3 = ttk.Frame(stepper_frame)
+        stepper_row3.pack(fill=tk.X, pady=2)
+        ttk.Label(stepper_row3, text="Limits deg:").pack(side=tk.LEFT)
+        ttk.Entry(stepper_row3, textvariable=self.stepper_min_deg_var, width=7).pack(side=tk.LEFT, padx=(4, 2))
+        ttk.Label(stepper_row3, text="..").pack(side=tk.LEFT)
+        ttk.Entry(stepper_row3, textvariable=self.stepper_max_deg_var, width=7).pack(side=tk.LEFT, padx=(2, 4))
+        ttk.Button(stepper_row3, text="Set limits", command=self.stepper_set_limits).pack(side=tk.LEFT, padx=2)
+        ttk.Label(stepper_row3, text="half-steps/rev:").pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Entry(stepper_row3, textvariable=self.stepper_steps_per_rev_var, width=6).pack(side=tk.LEFT, padx=(2, 4))
+        ttk.Button(
+            stepper_row3, text="Set steps/rev", command=self.stepper_set_steps_per_rev
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(
+            stepper_row3, text="Restore pos on boot", variable=self.stepper_restore_var,
+            command=self.stepper_set_restore
+        ).pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Button(stepper_row3, text="Get config", command=self.stepper_get_config).pack(side=tk.LEFT, padx=2)
 
         ttk.Label(stepper_frame, textvariable=self.stepper_status_var).pack(fill=tk.X, pady=(2, 0))
 
@@ -637,6 +674,36 @@ class ServoGui:
         if self._send_frame(CMD_STEPPER_SET_ZERO, b""):
             self.log("Stepper set zero")
 
+    def stepper_set_limits(self) -> None:
+        try:
+            min_deg = float(self.stepper_min_deg_var.get().replace(",", "."))
+            max_deg = float(self.stepper_max_deg_var.get().replace(",", "."))
+        except ValueError:
+            self.log("Invalid stepper limits")
+            return
+        min_mdeg = int(round(min_deg * 1000.0))
+        max_mdeg = int(round(max_deg * 1000.0))
+        if self._send_frame(CMD_STEPPER_SET_LIMITS, struct.pack("<ii", min_mdeg, max_mdeg)):
+            self.log(f"Stepper limits -> {min_deg:.3f} .. {max_deg:.3f}°")
+
+    def stepper_set_steps_per_rev(self) -> None:
+        try:
+            steps_per_rev = int(self.stepper_steps_per_rev_var.get(), 0)
+        except ValueError:
+            self.log("Invalid steps/rev")
+            return
+        if self._send_frame(CMD_STEPPER_SET_STEPS_PER_REV, struct.pack("<H", steps_per_rev)):
+            self.log(f"Stepper half-steps/rev -> {steps_per_rev}")
+
+    def stepper_set_restore(self) -> None:
+        enable = 1 if self.stepper_restore_var.get() else 0
+        if self._send_frame(CMD_STEPPER_SET_RESTORE, bytes([enable])):
+            self.log(f"Stepper restore position -> {enable} (use Save config to persist)")
+
+    def stepper_get_config(self) -> None:
+        if self._send_frame(CMD_STEPPER_GET_CONFIG, b""):
+            self.log("Get stepper config")
+
     def get_version(self) -> None:
         if self._send_frame(CMD_GET_VERSION, b""):
             self.log("Get version")
@@ -656,6 +723,10 @@ class ServoGui:
     def get_status(self) -> None:
         if self._send_frame(CMD_GET_STATUS, b""):
             self.log("Get status")
+
+    def get_diag(self) -> None:
+        if self._send_frame(CMD_GET_DIAG, b""):
+            self.log("Get diagnostics")
 
     def save_config(self) -> None:
         if self._send_frame(CMD_SAVE_CONFIG, b""):
@@ -899,6 +970,9 @@ class ServoGui:
             RESPONSE_FLAG | CMD_STEPPER_ENABLE,
             RESPONSE_FLAG | CMD_STEPPER_SET_ZERO,
             RESPONSE_FLAG | CMD_STEPPER_TARGET_DEG,
+            RESPONSE_FLAG | CMD_STEPPER_SET_LIMITS,
+            RESPONSE_FLAG | CMD_STEPPER_SET_STEPS_PER_REV,
+            RESPONSE_FLAG | CMD_STEPPER_SET_RESTORE,
         ):
             names = {
                 RESPONSE_FLAG | CMD_STOP: "STOP",
@@ -919,6 +993,9 @@ class ServoGui:
                 RESPONSE_FLAG | CMD_STEPPER_ENABLE: "STEPPER_ENABLE",
                 RESPONSE_FLAG | CMD_STEPPER_SET_ZERO: "STEPPER_SET_ZERO",
                 RESPONSE_FLAG | CMD_STEPPER_TARGET_DEG: "STEPPER_TARGET_DEG",
+                RESPONSE_FLAG | CMD_STEPPER_SET_LIMITS: "STEPPER_SET_LIMITS",
+                RESPONSE_FLAG | CMD_STEPPER_SET_STEPS_PER_REV: "STEPPER_SET_STEPS_PER_REV",
+                RESPONSE_FLAG | CMD_STEPPER_SET_RESTORE: "STEPPER_SET_RESTORE",
             }
             if len(payload) >= 1:
                 self.log(f"{names[cmd]} response: {status_name(payload[0])}")
@@ -1020,6 +1097,42 @@ class ServoGui:
                 self.log(f"Get stepper angle response: {status_name(payload[0])}")
             else:
                 self.log("Malformed STEPPER_GET_ANGLE response")
+        elif cmd == (RESPONSE_FLAG | CMD_STEPPER_GET_CONFIG):
+            if len(payload) >= 12 and payload[0] == 0:
+                steps_per_rev = struct.unpack_from("<H", payload, 1)[0]
+                min_mdeg, max_mdeg = struct.unpack_from("<ii", payload, 3)
+                restore = payload[11]
+                self.stepper_min_deg_var.set(f"{min_mdeg / 1000.0:g}")
+                self.stepper_max_deg_var.set(f"{max_mdeg / 1000.0:g}")
+                self.stepper_steps_per_rev_var.set(str(steps_per_rev))
+                self.stepper_restore_var.set(bool(restore))
+                self.log(
+                    f"Stepper config: steps_per_rev={steps_per_rev}, "
+                    f"limits={min_mdeg / 1000.0:.3f}..{max_mdeg / 1000.0:.3f}°, "
+                    f"restore_pos={restore}"
+                )
+            elif len(payload) >= 1:
+                self.log(f"Get stepper config response: {status_name(payload[0])}")
+            else:
+                self.log("Malformed STEPPER_GET_CONFIG response")
+        elif cmd == (RESPONSE_FLAG | CMD_GET_DIAG):
+            if len(payload) >= 14 and payload[0] == 0:
+                reset_cause = payload[1]
+                reset_names = [name for bit, name in RESET_CAUSE_TEXT if reset_cause & bit]
+                crc_errors, rx_overflow, tx_dropped, link_timeouts, watchdog_trips, estops = (
+                    struct.unpack_from("<HHHHHH", payload, 2)
+                )
+                self.log(
+                    f"Diag: reset={', '.join(reset_names) if reset_names else 'none'} "
+                    f"(0x{reset_cause:02X}), crc_errors={crc_errors}, "
+                    f"rx_overflow={rx_overflow}, tx_dropped={tx_dropped}, "
+                    f"link_timeouts={link_timeouts}, watchdog_trips={watchdog_trips}, "
+                    f"estops={estops}"
+                )
+            elif len(payload) >= 1:
+                self.log(f"Get diag response: {status_name(payload[0])}")
+            else:
+                self.log("Malformed GET_DIAG response")
         else:
             self.log(f"RX unknown frame cmd=0x{cmd:02X} seq=0x{seq:02X} payload={payload.hex(' ')}")
 

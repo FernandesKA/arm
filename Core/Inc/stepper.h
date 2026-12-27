@@ -31,6 +31,15 @@ extern "C" {
 #define STEPPER_DEFAULT_STEP_PERIOD_MS 3U
 #define STEPPER_MIN_STEP_PERIOD_MS     1U
 #define STEPPER_MAX_STEP_PERIOD_MS     1000U
+/* Time to accelerate from standstill to max speed (and to brake back to 0). */
+#define STEPPER_ACCEL_TIME_MS          120U
+
+/* Software travel limits and maximum representable angle (milli-degrees).
+ * Default limits are +/-1000 revolutions; 1 degree = 1000 mdeg = 360000/4096
+ * half-steps for 28BYJ-48. */
+#define STEPPER_MAX_LIMIT_MDEG         360000000
+#define STEPPER_DEFAULT_MIN_MDEG       (-STEPPER_MAX_LIMIT_MDEG)
+#define STEPPER_DEFAULT_MAX_MDEG       STEPPER_MAX_LIMIT_MDEG
 
 /* Startup self-test: move this many half-steps away and back to zero. */
 #define STEPPER_SELF_TEST_HALF_STEPS   256
@@ -51,6 +60,15 @@ void Stepper_GetStatus(uint8_t *busy,
                        int32_t *target_steps);
 void Stepper_GetAngleMilliDeg(int32_t *pos_mdeg, int32_t *target_mdeg);
 uint16_t Stepper_GetStepsPerRev(void);
+uint8_t Stepper_IsBusy(void);
+
+uint8_t Stepper_SetStepsPerRev(uint16_t steps_per_rev);
+uint8_t Stepper_SetLimits(int32_t min_mdeg, int32_t max_mdeg);
+void Stepper_GetLimits(int32_t *min_mdeg, int32_t *max_mdeg);
+uint8_t Stepper_SetRestorePosition(uint8_t enable);
+uint8_t Stepper_GetRestorePosition(void);
+void Stepper_RestorePosition(int32_t pos_steps);
+int32_t Stepper_GetPositionSteps(void);
 
 /* Hooks from the global safety state machine. */
 void Stepper_EmergencyStop(void);

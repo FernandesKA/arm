@@ -10,6 +10,7 @@
 #include "tim.h"
 #include "usart.h"
 #include "stepper.h"
+#include "servo_logic.h"
 
 #define RESPONSE_CACHE_SIZE 8U
 #define PROTO_FRAME_MAX_SIZE (7U + PROTO_MAX_PAYLOAD)
@@ -49,6 +50,7 @@ static uint8_t response_cache_next = 0U;
 static uint16_t telemetry_interval_ms = 0U;
 static uint32_t telemetry_last_tick = 0U;
 static uint8_t telemetry_seq = 0U;
+static uint16_t crc_error_count = 0U;
 
 static int32_t Protocol_ReadInt32LE(const uint8_t *data)
 {
@@ -66,35 +68,6 @@ static void Protocol_WriteInt32LE(uint8_t *data, int32_t value)
   data[1] = (uint8_t)((v >> 8) & 0xFFU);
   data[2] = (uint8_t)((v >> 16) & 0xFFU);
   data[3] = (uint8_t)((v >> 24) & 0xFFU);
-}
-
-static uint16_t Protocol_Crc16Update(uint16_t crc, uint8_t byte)
-{
-  crc ^= (uint16_t)((uint16_t)byte << 8);
-  for (uint8_t bit = 0U; bit < 8U; bit++)
-  {
-    if ((crc & 0x8000U) != 0U)
-    {
-      crc = (uint16_t)((crc << 1) ^ 0x1021U);
-    }
-    else
-    {
-      crc = (uint16_t)(crc << 1);
-    }
-  }
-  return crc;
-}
-
-static uint16_t Protocol_Crc16(const uint8_t *data, uint16_t length)
-{
-  uint16_t crc = 0xFFFFU;
-
-  for (uint16_t i = 0U; i < length; i++)
-  {
-    crc = Protocol_Crc16Update(crc, data[i]);
-  }
-
-  return crc;
 }
 
 static void Protocol_SendFrame(uint8_t cmd,
@@ -123,7 +96,7 @@ static void Protocol_SendFrame(uint8_t cmd,
     frame[5U + i] = payload[i];
   }
 
-  crc = Protocol_Crc16(&frame[2], (uint16_t)length + 3U);
+  crc = Servo_LogicCrc16(&frame[2], (uint16_t)length + 3U);
   frame[5U + length] = (uint8_t)(crc & 0xFFU);
   frame[6U + length] = (uint8_t)((crc >> 8) & 0xFFU);
   total_len = (uint8_t)(length + 7U);
@@ -787,7 +760,7 @@ static void Protocol_HandleFrame(uint8_t cmd,
       target_steps = Protocol_ReadInt32LE(payload);
       if (Stepper_MoveTo(target_steps) == 0U)
       {
-        Protocol_SendStatus(cmd, PROTO_STATUS_EMERGENCY_STOP, seq);
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_ANGLE, seq);
         return;
       }
       Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
@@ -913,7 +886,7 @@ static void Protocol_HandleFrame(uint8_t cmd,
       target_mdeg = Protocol_ReadInt32LE(payload);
       if (Stepper_MoveToMilliDeg(target_mdeg) == 0U)
       {
-        Protocol_SendStatus(cmd, PROTO_STATUS_EMERGENCY_STOP, seq);
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_ANGLE, seq);
         return;
       }
       Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
@@ -940,6 +913,120 @@ static void Protocol_HandleFrame(uint8_t cmd,
       response[9] = (uint8_t)(steps_per_rev & 0xFFU);
       response[10] = (uint8_t)((steps_per_rev >> 8) & 0xFFU);
       Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 11U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_SET_LIMITS:
+    {
+      int32_t min_mdeg;
+      int32_t max_mdeg;
+
+      if (length != 8U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      min_mdeg = Protocol_ReadInt32LE(payload);
+      max_mdeg = Protocol_ReadInt32LE(payload + 4U);
+      if (Stepper_SetLimits(min_mdeg, max_mdeg) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_SET_STEPS_PER_REV:
+    {
+      uint16_t steps_per_rev;
+
+      if (length != 2U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      steps_per_rev = (uint16_t)payload[0] | (uint16_t)((uint16_t)payload[1] << 8);
+      if (Stepper_SetStepsPerRev(steps_per_rev) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_SET_RESTORE:
+    {
+      if (length != 1U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      if (Stepper_SetRestorePosition(payload[0]) == 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_VALUE, seq);
+        return;
+      }
+      Protocol_SendStatus(cmd, PROTO_STATUS_OK, seq);
+      return;
+    }
+
+    case PROTO_CMD_STEPPER_GET_CONFIG:
+    {
+      uint8_t response[12];
+      int32_t min_mdeg;
+      int32_t max_mdeg;
+      uint16_t steps_per_rev;
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      steps_per_rev = Stepper_GetStepsPerRev();
+      Stepper_GetLimits(&min_mdeg, &max_mdeg);
+      response[0] = PROTO_STATUS_OK;
+      response[1] = (uint8_t)(steps_per_rev & 0xFFU);
+      response[2] = (uint8_t)((steps_per_rev >> 8) & 0xFFU);
+      Protocol_WriteInt32LE(&response[3], min_mdeg);
+      Protocol_WriteInt32LE(&response[7], max_mdeg);
+      response[11] = Stepper_GetRestorePosition();
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 12U, seq, 1U);
+      return;
+    }
+
+    case PROTO_CMD_GET_DIAG:
+    {
+      uint8_t response[14];
+      uint16_t rx_overflow;
+      uint16_t tx_dropped;
+      uint16_t link_timeouts;
+      uint16_t watchdog_trips;
+      uint16_t estops;
+
+      if (length != 0U)
+      {
+        Protocol_SendStatus(cmd, PROTO_STATUS_INVALID_LENGTH, seq);
+        return;
+      }
+      Uart_GetCounters(&rx_overflow, &tx_dropped);
+      Servo_GetDiag(&link_timeouts, &watchdog_trips, &estops);
+      response[0] = PROTO_STATUS_OK;
+      response[1] = Servo_GetResetCause();
+      response[2] = (uint8_t)(crc_error_count & 0xFFU);
+      response[3] = (uint8_t)((crc_error_count >> 8) & 0xFFU);
+      response[4] = (uint8_t)(rx_overflow & 0xFFU);
+      response[5] = (uint8_t)((rx_overflow >> 8) & 0xFFU);
+      response[6] = (uint8_t)(tx_dropped & 0xFFU);
+      response[7] = (uint8_t)((tx_dropped >> 8) & 0xFFU);
+      response[8] = (uint8_t)(link_timeouts & 0xFFU);
+      response[9] = (uint8_t)((link_timeouts >> 8) & 0xFFU);
+      response[10] = (uint8_t)(watchdog_trips & 0xFFU);
+      response[11] = (uint8_t)((watchdog_trips >> 8) & 0xFFU);
+      response[12] = (uint8_t)(estops & 0xFFU);
+      response[13] = (uint8_t)((estops >> 8) & 0xFFU);
+      Protocol_SendFrame((uint8_t)(PROTO_RESPONSE_FLAG | cmd), response, 14U, seq, 1U);
       return;
     }
 
@@ -1032,17 +1119,21 @@ static void Protocol_ParseByte(uint8_t byte)
       uint16_t crc_calc = 0xFFFFU;
 
       frame_crc_rx |= (uint16_t)((uint16_t)byte << 8);
-      crc_calc = Protocol_Crc16Update(crc_calc, frame_cmd);
-      crc_calc = Protocol_Crc16Update(crc_calc, frame_len);
-      crc_calc = Protocol_Crc16Update(crc_calc, frame_seq);
+      crc_calc = Servo_LogicCrc16Update(crc_calc, frame_cmd);
+      crc_calc = Servo_LogicCrc16Update(crc_calc, frame_len);
+      crc_calc = Servo_LogicCrc16Update(crc_calc, frame_seq);
       for (uint8_t i = 0U; i < frame_len; i++)
       {
-        crc_calc = Protocol_Crc16Update(crc_calc, frame_payload[i]);
+        crc_calc = Servo_LogicCrc16Update(crc_calc, frame_payload[i]);
       }
 
       if (frame_crc_rx == crc_calc)
       {
         Protocol_HandleValidFrame(frame_cmd, frame_payload, frame_len, frame_seq);
+      }
+      else if (crc_error_count < 0xFFFFU)
+      {
+        crc_error_count++;
       }
 
       parser_state = PARSER_SYNC0;
@@ -1072,6 +1163,7 @@ void Protocol_Init(void)
   telemetry_interval_ms = 0U;
   telemetry_last_tick = 0U;
   telemetry_seq = 0U;
+  crc_error_count = 0U;
 }
 
 void Protocol_Task(void)

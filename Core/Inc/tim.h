@@ -101,6 +101,9 @@ void Servo_GetTimeouts(uint16_t *command_timeout_ms, uint16_t *watchdog_timeout_
 uint8_t Servo_SetMaxActiveChannels(uint8_t max_channels);
 uint8_t Servo_GetMaxActiveChannels(void);
 
+void Servo_GetDiag(uint16_t *link_timeouts, uint16_t *watchdog_trips, uint16_t *estops);
+uint8_t Servo_GetResetCause(void);
+
 uint8_t Servo_SetTargetAngle(uint8_t servo_index, uint8_t angle_deg);
 uint8_t Servo_GetTargetAngle(uint8_t servo_index);
 uint8_t Servo_GetCurrentAngle(uint8_t servo_index);
